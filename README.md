@@ -1,126 +1,240 @@
 <div align="center">
 
-# 🏗️ scaffold
+# 🛡️ laravel-go-pbac
 
-**The kirchDev baseline — everything a new repo should ship with on day one, nothing more**
+**Policy-based access control for [Laravel for Go](https://laravel.com/go/docs) — roles, permissions, multi-tenant scoping and decision tracing, on the same schema as [laravel-pbac](https://github.com/kirchDev/laravel-pbac).**
+
+[![Go Reference](https://pkg.go.dev/badge/github.com/kirchDev/laravel-go-pbac.svg)](https://pkg.go.dev/github.com/kirchDev/laravel-go-pbac)
+[![Release](https://img.shields.io/github/v/release/kirchDev/laravel-go-pbac?style=flat-square&color=4f46e5)](https://github.com/kirchDev/laravel-go-pbac/releases)
+[![Tests](https://img.shields.io/github/actions/workflow/status/kirchDev/laravel-go-pbac/ci.yml?branch=main&style=flat-square&label=tests)](https://github.com/kirchDev/laravel-go-pbac/actions/workflows/ci.yml)
+[![Go](https://img.shields.io/github/go-mod/go-version/kirchDev/laravel-go-pbac?style=flat-square&color=00add8)](go.mod)
+[![License: MIT](https://img.shields.io/github/license/kirchDev/laravel-go-pbac?style=flat-square&color=10b981)](LICENSE)
 
 </div>
 
 ---
 
-```bash
-gh repo create my-new-repo --template TitusKirch/scaffold
+```go
+pbac.Allows(pbac.WithOrganisation(ctx, org.ID), &user, "members.invite") // ✅ true, nil
 ```
 
-That's it. Click **Use this template** (or use `gh`), edit a handful of placeholders, and the meta layer — lint, format, commit hooks, CI, CodeQL, Dependabot, release-please — is already wired up.
+That's it. Tenant-aware authorization in one call, answered from a per-request cache, with a trace of why.
 
-## 🚀 Setup
-
-After clicking **Use this template**:
-
-1. Clone your new repo.
-2. Replace the placeholders listed in [Customising the template](#-customising-the-template).
-3. Reset release-please as described in [Resetting release-please](#-resetting-release-please).
-4. `pnpm install` — Husky activates the hooks via the `prepare` script.
-5. Add your project code and ship the first commit:
-
-   ```bash
-   git commit -m "chore: initial commit from scaffold"
-   ```
-
-## ✨ What's in the box
-
-- **🟢 Node + pnpm pinned** — `.nvmrc` (Node 24), `pnpm-workspace.yaml` (pnpm 12 with sane defaults), `package.json` with `packageManager`.
-- **🧹 Lint & format via oxc** — `.oxlintrc.json`, `.oxfmtrc.json`, single `pnpm check` gate.
-- **🔷 TypeScript, no build step** — meta scripts and tool configs are `.ts`, run straight off Node 24's native type stripping; `tsconfig.json` + `pnpm typecheck`.
-- **🪝 Commit hooks** — Husky + `lint-staged` + `commitlint` enforcing Conventional Commits.
-- **🤖 Dependency PRs** — Dependabot (npm weekly, actions monthly) + `taze.config.ts` for interactive upgrades.
-- **🔁 release-please** — full workflow + config + manifest so the new repo can publish from its first commit.
-- **🛡️ GitHub workflows as calls** — six stubs pointing at central bodies in [`kirchDev/workflows`](https://github.com/kirchDev/workflows): CI, CodeQL, release-please, the promotion PR and the two queue workflows. 164 lines of trigger instead of a copied pipeline, and a central fix arrives by Dependabot bump.
-- **📋 Issue / PR templates** — bug report and feature request (`.yml` forms), questions routed to Discord, plus a PR checklist.
-- **📄 Standard meta** — `LICENSE`, `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `SECURITY.md`.
-- **🤖 Agent-ready** — `AGENTS.md`, `.tituskirch-skills.json`, baseline `.claude/settings.json` permissions, `pnpm skills:update` wiring.
-
-The actual project code can be anything — PHP, Go, Rust, Vue, plain shell. `scaffold` only owns the meta layer that sits on top.
-
-## 🤖 AI & skills
-
-Every repo from this template is agent-ready on day one:
-
-- **`AGENTS.md`** — one set of guidance for Claude Code and vendor-neutral agent tools (Codex, OpenCode, Cursor, Copilot). Claude Code reads it only while no `CLAUDE.md` sits beside or above it.
-- **`.claude/settings.json`** — baseline permissions: read-only git, `git push` and the `pnpm` check scripts are allowed; destructive git (force-push, `reset --hard`, `clean -f`, …) is denied.
-- **`.tituskirch-skills.json`** — configures the [TitusKirch skills](https://github.com/TitusKirch/skills) (commit, PR, issue, release, docs) per repo.
-
-Install the skill bundle, then keep project-scoped skills fresh:
+## 📦 Installation
 
 ```bash
-pnpm dlx skills add TitusKirch/skills   # add the bundle — npx / yarn dlx / bunx work too
-pnpm skills:update                       # refresh project-scoped skills
+go get github.com/kirchDev/laravel-go-pbac
 ```
 
-## 🧰 Customising the template
+List the package in `bootstrap/app.go`. It brings its settings, the migrations, two console commands and the `pbac.From(ctx)` service:
 
-Every file below references `TitusKirch/scaffold`, the maintainer's name, or the maintainer's email. Search-and-replace these to your repo's identity before the first push.
+```go
+import (
+	pbac "github.com/kirchDev/laravel-go-pbac"
+	laravel "go.laravel.com"
+)
 
-| File                                  | Replace                                                                          |
-| :------------------------------------ | :------------------------------------------------------------------------------- |
-| `package.json`                        | `name`, `description`, `homepage`, `bugs.url`, `repository.url`, `author`        |
-| `README.md`                           | Project title, tagline, hook snippet, every `TitusKirch/scaffold` link           |
-| `LICENSE`                             | Copyright year + holder                                                          |
-| `CODE_OF_CONDUCT.md`                  | Enforcement contact email                                                        |
-| `CONTRIBUTING.md`                     | Every `TitusKirch/scaffold` link, the development setup section                  |
-| `SECURITY.md`                         | Advisory URL, contact email, scope wording                                       |
-| `.github/ISSUE_TEMPLATE/*.yml`        | Generic as shipped. `config.yml` links questions/ideas/possible-bugs to the Discord forum — private repos without a forum drop that block; optionally add stack-specific version fields to `bug_report.yml` |
-| `.github/pull_request_template.md`    | Example commit message in the title hint                                         |
-| `release-please-config.json`          | `packages["."]["package-name"]`                                                  |
-| `AGENTS.md`                           | **Rewrite** for the new repo — scaffold-specific. Keep the name: a `CLAUDE.md` beside it stops Claude Code from reading it |
-| `docs/`                               | Explains the template's own defaults — keep while they hold, replace as the repo's own docs grow |
+func Options() laravel.Options {
+	return laravel.Options{
+		Packages: []laravel.Package{pbac.New()},
+		// ...
+	}
+}
+```
 
-> [!TIP]
-> A quick `grep -rn "TitusKirch/scaffold" .` catches every reference in one sweep.
+The migrations run with your own on the next `laravel migrate`, and `laraveltest.RefreshDatabase` builds them into your test database.
 
 > [!IMPORTANT]
-> **Private repo?** Three defaults are public-only. Delete `.github/workflows/codeql.yml` (CodeQL needs GitHub Advanced Security — free only on public repos), swap the MIT `LICENSE` + README footer for a proprietary notice with `package.json` `"license": "UNLICENSED"`, and drop the Discord `contact_links` block from `.github/ISSUE_TEMPLATE/config.yml`. Note too that the workflow bodies live in a **public** repository — a private repo can still call them, but the reverse is not true.
+> Set table names, column names and key types (`Config.Tables`, `Columns`, `Keys`) **before** you migrate — the migrations bake them into the schema.
 
-## 🔁 Resetting release-please
+## 🚀 Quick start
 
-`scaffold`'s manifest carries the template's own version, so a new repo resets it before its first release — release-please then proposes a first release PR after your first conventional commit on `main`:
+Any model can hold roles — the package reads its morph type and primary key, no embedding or interface required:
+
+```go
+editor, err := pbac.FindOrCreateRole(ctx, "editor")
+err = editor.GivePermissionTo(ctx, "posts.update")
+err = pbac.AssignRole(ctx, &user, editor)
+
+pbac.Allows(ctx, &user, "posts.update")                       // ✅ true — every post
+pbac.Allows(ctx, &user, "posts.update", pbac.TargetOf(&post)) // ✅ true
+pbac.Inspect(ctx, &user, "posts.update")                      // ✅ *Decision with a trace
+```
+
+A grant can also target a single model: `role.GivePermissionTo(ctx, "posts.delete", pbac.TargetOf(&post))`.
+
+## ✨ Features
+
+- **🎭 Roles & permissions** — grants for every model or for one target model, integer / UUID / ULID keys.
+- **🏢 Organisation/tenant scoping** — carried by the `context.Context`, so a scope ends with the context it lives in and never leaks into another request.
+- **🚪 Policy integration** — `pbac.Ability` and `pbac.AbilityOr` return an `auth.Ability`, ready for your `policies` package.
+- **⚡ Per-request cache** — repeated checks in one request or job are free; every write through the package forgets it.
+- **🔍 Decision trace** — the steps behind every decision, redacted in production; optional structured logging through `log/slog`.
+- **🧰 Configurable schema** — table names, column names and key types, read when the migrations run.
+- **🔁 Shared database with laravel-pbac** — same tables, same migration names: a PHP and a Go application can authorize against one database.
+
+## 🚪 Authorizing in policies
+
+Laravel for Go has no global gate, so a policy asks PBAC and keeps its own rule for abilities PBAC doesn't manage:
+
+```go
+func UpdatePost(ctx context.Context, post *models.Post) auth.Ability[models.User] {
+	return pbac.AbilityOr(ctx, "posts.update", func(user *models.User) error {
+		return auth.Allow(user.ID == post.UserID) // until posts.update exists
+	}, pbac.TargetOf(post))
+}
+
+if err := auth.Authorize(r, policies.UpdatePost(r, &post)); err != nil {
+	return web.Fail(err) // 403 with the reason code
+}
+```
+
+`pbac.Inspect` returns `nil` for an ability no permission row names, so your own rule keeps deciding until you create one. `PBAC_MANAGE_EXISTING_PERMISSIONS_ONLY=false` denies those instead, and `PBAC_FALLBACK_TO_POLICIES=false` ignores the fallback. The [guide](docs/1.guides/1.authorize-in-policies.md) covers rolling it out.
+
+## 🏢 Multi-tenant authorization
+
+Enable organisation scoping (`PBAC_ORGANISATION_ENABLED=true`), then scope the checks:
+
+```go
+admin, _ := pbac.FindOrCreateOrganisationRole(ctx, org.ID, "admin") // organisation-bound
+support, _ := pbac.FindOrCreateRole(ctx, "support")                 // global
+
+inOrg := pbac.WithOrganisation(ctx, org.ID)
+pbac.Allows(inOrg, &user, "members.invite")                          // org roles + global roles
+pbac.Allows(pbac.WithoutOrganisation(ctx), &user, "admin.impersonate") // global roles only
+```
+
+The organisation is part of the cache key, so a decision made in one organisation is never reused in another. To take the organisation from the request instead of passing it around, set `Config.ResolveOrganisation`, for example to read the tenant your middleware stored in the context.
 
 <details>
-<summary>The six reset steps</summary>
+<summary>Resolving roles by name never crosses scopes</summary>
 
-1. **Manifest** — set `.release-please-manifest.json` to `{ ".": "0.0.0" }` and `package.json` `version` to `0.0.0` (`release-type: node` bumps both).
-2. **Changelog** — delete the inherited `CHANGELOG.md`.
-3. **Config** — update `release-please-config.json` → `packages["."]["package-name"]` to your repo name.
-4. **Workflow permissions** — in **Settings → Actions → General → Workflow permissions**, enable **Read and write permissions** so release-please can open its PR.
-5. **Tags & releases (optional)** — if you copied the repo with history, drop old tags:
-
-   ```bash
-   git tag -l | xargs -r git tag -d
-   ```
-
-   …and clear any stale entries on the GitHub **Releases** tab.
-
-6. **First commit** — push a Conventional Commit on `main` (`feat: …`, `fix: …`). release-please opens the initial release PR; merge it and your first tagged release ships.
+`pbac.Named("owner")` looks in the active organisation only and fails with a `*NoActiveOrganisationError` outside `WithOrganisation` while organisations are enabled — a forgotten scope must not silently pick a global role of the same name. `pbac.Global("superadmin")` finds a global role explicitly, and `pbac.RoleKey(id)` finds one by its primary key.
 
 </details>
 
-## 💡 Why "scaffold" and not "template-\*"
+## 🧰 Console commands
 
-Single word, brandable, language-neutral. Future stack-specific templates can sit next to it as `scaffold-laravel`, `scaffold-nuxt`, etc.
+Bootstrapping the first administrator is a data operation, not a migration:
+
+```bash
+# Grant a global role to the user with key 1
+laravel pbac:role:assign --global 1 superadmin
+
+# Grant an organisation-bound role to a model of another morph type
+laravel pbac:role:assign --organisation=42 --type=member 0190c3e2-… owner
+
+# Take it away again
+laravel pbac:role:revoke --global 1 superadmin
+```
+
+<details>
+<summary>All command options</summary>
+
+| Option           | What it does                                                                                     |
+| :--------------- | :----------------------------------------------------------------------------------------------- |
+| `--global`       | Target the global role. Required while organisations are enabled and the role isn't bound to one. |
+| `--organisation` | Target the role bound to this organisation. Mutually exclusive with `--global`.                   |
+| `--type`         | Morph type of the model that holds the role. Defaults to `PBAC_DEFAULT_MORPH` (`user`).            |
+
+</details>
+
+> [!IMPORTANT]
+> **Scope is never inferred.** While organisations are enabled, exactly one of `--global` / `--organisation=` is required. With them off, neither flag applies.
+
+Both commands print the model's resulting roles, which is the verification a bootstrap call needs. Moving over from spatie/laravel-permission? `PBAC_ENABLE_SPATIE_MIGRATION_COMMAND=true` registers `pbac:migrate-from-spatie` — see the [guide](docs/1.guides/3.migrate-from-spatie-laravel-permission.md).
+
+## 🔍 Decision trace
+
+Every decision carries its reason code and the steps that led to it:
+
+```go
+decision, err := pbac.Inspect(ctx, &user, "posts.update")
+
+decision.Reason()              // "pbac.role_permission_allowed" | "pbac.no_matching_role_permission" | …
+decision.Trace().Formatted()   // "role_permission_query(allowed=true, targeted=false) → role_permission_allowed"
+pbac.LastDecision(ctx)         // the latest decision of this request
+```
+
+Production redacts the trace context unless `APP_DEBUG` is on (step names stay). `PBAC_TRACE_REDACT=true|false` forces it either way, and `pbac.WithUnredactedTrace(ctx)` lifts it for one debugging scope.
+
+<details>
+<summary>Structured logging of decisions</summary>
+
+`PBAC_TRACE_LOG=true` writes each fresh decision as a `pbac.decision` record to the default `slog` logger, at `PBAC_TRACE_LOG_LEVEL` (`info`). `PBAC_TRACE_LOG_ON=deny` (the default) logs denials only, `all` logs every decision.
+
+</details>
+
+## ⚡ The per-request cache
+
+Each request, job and command gets its own cache for decisions and permission lookups — nothing to install. Every write through the package — roles, permissions, grants, assignments — forgets it. A write that bypasses the package calls `pbac.ForgetCached(ctx)`.
+
+## 🔁 Sharing a database with laravel-pbac
+
+The migrations carry the same names, tables, columns and indexes as [laravel-pbac](https://github.com/kirchDev/laravel-pbac)'s for the same settings, so either application can migrate first. The one thing to align is the morph type: Laravel for Go stores `user`, Laravel stores `App\Models\User` unless a morph map says otherwise. The [guide](docs/1.guides/2.share-a-database-with-laravel-pbac.md) walks through it.
+
+## 🚨 Errors and startup checks
+
+The package's errors carry an HTTP status (`StatusCode()`): a role or permission that isn't found answers **404**, a role looked up by name outside `WithOrganisation` while organisations are enabled answers **500** — that one is a bug in the calling code. Map either differently in your application's `Errors`.
+
+`Register` checks the table and column names, key types and logging settings when the application starts, so a setting the migrations or queries couldn't use stops the deploy instead of failing the first request.
+
+## 🧹 Cascade behaviour on delete
+
+| When you delete…               | These rows go away automatically                                            |
+| :----------------------------- | :-------------------------------------------------------------------------- |
+| A role                         | All `role_has_permissions` rows for that role + all `model_has_roles` rows. |
+| A permission                   | All `role_has_permissions` rows referencing it.                             |
+| A host model (e.g. a user) row | **Not** automatic. `model_has_roles` rows on the morph side are orphaned.   |
+
+The host-model side is polymorphic (`model_type` + `model_id`), so no foreign key enforces it. Remove a model's roles with `pbac.SyncRoles(ctx, &user)` when you delete it, or prune them periodically.
+
+## ⚙️ Configuration
+
+| Setting                          | Env                                     | What it controls                                                     |
+| :------------------------------- | :-------------------------------------- | :------------------------------------------------------------------- |
+| `OrganisationEnabled`            | `PBAC_ORGANISATION_ENABLED`             | Organisation-bound roles. Default `false`.                           |
+| `ManageExistingPermissionsOnly`  | `PBAC_MANAGE_EXISTING_PERMISSIONS_ONLY` | Leave abilities without a permission row undecided. Default `true`.  |
+| `FallbackToPolicies`             | `PBAC_FALLBACK_TO_POLICIES`             | Let `AbilityOr` fall back for unmanaged abilities. Default `true`.   |
+| `RedactTraces`                   | `PBAC_TRACE_REDACT`                     | Force trace redaction on or off. Default: redact in production.      |
+| `LogDecisions` / `LogOn`         | `PBAC_TRACE_LOG` / `PBAC_TRACE_LOG_ON`  | Log decisions to `slog`. Default off / `deny`.                       |
+| `LogLevel`                       | `PBAC_TRACE_LOG_LEVEL`                  | Level of the decision records. Default `info`.                       |
+| `DefaultMorph`                   | `PBAC_DEFAULT_MORPH`                    | Morph type the console commands assume. Default `user`.              |
+| `SpatieMigrationCommand`         | `PBAC_ENABLE_SPATIE_MIGRATION_COMMAND`  | Register `pbac:migrate-from-spatie`. Default `false`.                |
+| `ResolveOrganisation`            | —                                       | The organisation of a context without `WithOrganisation`.            |
+| `Tables.*` / `Columns.*`         | —                                       | Table and column names. Set **before** migrating.                    |
+| `Keys.*`                         | —                                       | `KeyID` / `KeyUUID` / `KeyULID` per key kind. Set **before** migrating. |
+
+Change any of them in code; the functions run after the environment is read:
+
+```go
+pbac.New(func(cfg *pbac.Config) {
+	cfg.Keys.ModelMorph = pbac.KeyUUID
+	cfg.Tables.Roles = "acl_roles"
+})
+```
+
+<details>
+<summary>What differs from laravel-pbac</summary>
+
+- **No gate hook.** Laravel for Go checks abilities through policy functions, so there is no `gate.enabled` / `before_hook_enabled`; policies call `pbac.Ability` or `pbac.AbilityOr`. `fallback_to_laravel_gates` is `FallbackToPolicies`.
+- **The organisation lives in the context.** `WithOrganisation` returns a new context instead of setting state on a resolver, so there is nothing to reset between requests and no Octane listener.
+- **Migrations are registered, not published.** They run with the application's own; the names stay the shared ones.
+- **Console flags.** The commands take the model's key and `--type=<morph>` instead of `--model` / `--column`, and don't look the model up first.
+- **Logging** goes to the default `slog` logger instead of a log channel, and the cache is per unit of work only (no `cache.*` store settings).
+
+</details>
 
 ## 🤝 Contributing
 
-PRs welcome. Conventional Commits required (enforced via commitlint). Husky runs the project's linters/formatters on `git commit`.
+PRs welcome — branch off and target `dev`. Conventional Commits required (enforced via commitlint); husky lints and formats on `git commit`. `go test ./...` runs the suite on in-memory SQLite, each test on its own `laraveltest` application — no host app required. Setup and the full set of checks: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 > [!TIP]
-> Run `pnpm check:fix` before pushing — CI will catch what husky missed.
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow.
+> Run `pnpm check:fix` (meta tooling) and `gofmt -s -w .` before pushing — CI will catch what husky missed.
 
 ## 🛣️ Versioning
 
-[Semantic Versioning](https://semver.org/) via [release-please](https://github.com/googleapis/release-please) — see [CHANGELOG.md](CHANGELOG.md).
+[Semantic Versioning](https://semver.org/) via [release-please](https://github.com/googleapis/release-please) — see [CHANGELOG.md](CHANGELOG.md). Laravel for Go is pre-1.0 as well, so a minor release of this module may follow a breaking go.laravel.com minor.
 
 ## 📄 License
 

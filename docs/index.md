@@ -1,14 +1,17 @@
 ---
 title: Documentation
-description: Why the scaffold meta layer is built the way it is — the reasoning its files and AGENTS.md leave out.
-icon: lucide:book-open-text
+description: Guides for laravel-go-pbac that go beyond the README — policies, sharing a database with laravel-pbac and moving over from spatie/laravel-permission.
+navigation: false
 ---
 
-The rules live in [`AGENTS.md`](https://github.com/TitusKirch/scaffold/blob/main/AGENTS.md)
-and in the files themselves; setting a new repo up is the
-[README](https://github.com/TitusKirch/scaffold#readme)'s job. These pages hold
-what neither can state: why each default is set the way it is, and what was
-rejected along the way.
+These pages carry what the README cannot hold on one screen.
 
 ::page-cards
 ::
+
+Installation, the quick start and how organisation scoping, the per-request
+cache and the decision trace work are in the
+[README](https://github.com/kirchDev/laravel-go-pbac#readme). The API reference
+is on [pkg.go.dev](https://pkg.go.dev/github.com/kirchDev/laravel-go-pbac), and
+contributing lives in
+[`CONTRIBUTING.md`](https://github.com/kirchDev/laravel-go-pbac/blob/main/CONTRIBUTING.md).
