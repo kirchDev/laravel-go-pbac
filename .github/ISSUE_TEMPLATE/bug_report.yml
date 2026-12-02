@@ -62,8 +62,10 @@ body:
       label: Version & environment
       description: The versions and platform this happens on.
       placeholder: |
-        - Version / commit:
-        - Runtime (node / php / go / …):
+        - laravel-go-pbac version / commit:
+        - go.laravel.com version:
+        - Go version (`go version`):
+        - Database (SQLite / PostgreSQL / MySQL / MariaDB) and version:
         - OS:
     validations:
       required: true

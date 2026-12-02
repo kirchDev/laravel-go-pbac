@@ -1,7 +1,8 @@
 # yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
 
-# The checks come from this repo's own `check` script in package.json — adding
-# one there is enough, no workflow change needed.
+# Two bodies: `check` runs the package.json `check` script (lint, format,
+# typecheck and the permission-policy parity of the meta layer), `go` runs
+# gofmt, vet, golangci-lint, the build and the test suite on the module.
 name: CI
 
 on:
@@ -23,4 +24,11 @@ permissions:
 jobs:
   check:
     name: CI
-    uses: kirchDev/workflows/.github/workflows/_ci-check.yml@1d7a1746b99aa4e6c717d044f37ea98d3a8f6bfc # v0.18.0
+    uses: kirchDev/workflows/.github/workflows/_ci-check.yml@6d22afb8b470dddac65a53dbfa7a6363fb600d0f # v0.19.4
+
+  go:
+    name: Go
+    uses: kirchDev/workflows/.github/workflows/_ci-go.yml@6d22afb8b470dddac65a53dbfa7a6363fb600d0f # v0.19.4
+    with:
+      # The acceptance suite drives a Terraform provider; this module has none.
+      acceptance-tests: false

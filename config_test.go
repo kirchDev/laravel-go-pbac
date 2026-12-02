@@ -1,0 +1,124 @@
+package pbac_test
+
+import (
+	"log/slog"
+	"strings"
+	"testing"
+
+	laravel "go.laravel.com"
+	"go.laravel.com/config"
+	"go.laravel.com/laraveltest"
+
+	"github.com/kirchDev/laravel-go-pbac"
+)
+
+func startWith(env map[string]string, change func(cfg *pbac.Config)) error {
+	_, err := laravel.New(laravel.Options{
+		Config:   laraveltest.Config(),
+		Env:      config.NewEnv(env),
+		Packages: []laravel.Package{pbac.New(change)},
+	})
+
+	return err
+}
+
+func TestUnusableSettingsStopTheApplication(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		env    map[string]string
+		change func(cfg *pbac.Config)
+		want   string
+	}{
+		"an empty table name": {
+			change: func(cfg *pbac.Config) { cfg.Tables.Roles = "" },
+			want:   "pbac.Config.Tables.Roles is invalid",
+		},
+		"a column name with a quote": {
+			change: func(cfg *pbac.Config) { cfg.Columns.ModelMorphKey = `model"id` },
+			want:   "pbac.Config.Columns.ModelMorphKey is invalid",
+		},
+		"two tables with one name": {
+			change: func(cfg *pbac.Config) { cfg.Tables.Permissions = "roles" },
+			want:   "every table needs a name of its own",
+		},
+		"an unknown key type": {
+			change: func(cfg *pbac.Config) { cfg.Keys.ModelMorph = "snowflake" },
+			want:   "pbac.Config.Keys.ModelMorph is invalid",
+		},
+		"an unknown log trigger in code": {
+			change: func(cfg *pbac.Config) { cfg.LogOn = "sometimes" },
+			want:   "pbac.Config.LogOn is invalid",
+		},
+		"no default morph": {
+			change: func(cfg *pbac.Config) { cfg.DefaultMorph = "" },
+			want:   "pbac.Config.DefaultMorph is invalid",
+		},
+		"an unknown log trigger in the environment": {
+			env:  map[string]string{"PBAC_TRACE_LOG_ON": "sometimes"},
+			want: "PBAC_TRACE_LOG_ON",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			change := tc.change
+			if change == nil {
+				change = func(*pbac.Config) {}
+			}
+			err := startWith(tc.env, change)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v, want an error containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestTheEnvironmentSetsTheSwitches(t *testing.T) {
+	t.Parallel()
+	var got pbac.Config
+	err := startWith(map[string]string{
+		"PBAC_ORGANISATION_ENABLED":             "true",
+		"PBAC_MANAGE_EXISTING_PERMISSIONS_ONLY": "false",
+		"PBAC_FALLBACK_TO_POLICIES":             "false",
+		"PBAC_TRACE_REDACT":                     "false",
+		"PBAC_TRACE_LOG":                        "true",
+		"PBAC_TRACE_LOG_ON":                     "all",
+		"PBAC_TRACE_LOG_LEVEL":                  "debug",
+		"PBAC_DEFAULT_MORPH":                    "member",
+		"PBAC_ENABLE_SPATIE_MIGRATION_COMMAND":  "true",
+	}, func(cfg *pbac.Config) { got = *cfg })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !got.OrganisationEnabled || got.ManageExistingPermissionsOnly || got.FallbackToPolicies ||
+		got.RedactTraces == nil || *got.RedactTraces || !got.LogDecisions || got.LogOn != pbac.LogAll ||
+		got.LogLevel != slog.LevelDebug || got.DefaultMorph != "member" || !got.SpatieMigrationCommand {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestTheDefaults(t *testing.T) {
+	t.Parallel()
+	var got pbac.Config
+	if err := startWith(nil, func(cfg *pbac.Config) { got = *cfg }); err != nil {
+		t.Fatal(err)
+	}
+
+	if got.OrganisationEnabled || !got.ManageExistingPermissionsOnly || !got.FallbackToPolicies ||
+		got.RedactTraces != nil || got.LogDecisions || got.LogOn != pbac.LogDenials || got.LogLevel != slog.LevelInfo ||
+		got.DefaultMorph != "user" || got.SpatieMigrationCommand || got.ResolveOrganisation != nil {
+		t.Fatalf("got %+v", got)
+	}
+	if got.Tables.Roles != "roles" || got.Columns.RolePivotKey != "role_id" || got.Keys.Primary != pbac.KeyID {
+		t.Fatalf("got the schema %+v", got.Schema)
+	}
+}
+
+func TestTheServiceKeepsItsSettings(t *testing.T) {
+	t.Parallel()
+	ctx := newApp(t, withOrganisations).Context()
+
+	if !pbac.From(ctx).Config().OrganisationEnabled || !pbac.From(ctx).Schema().OrganisationEnabled {
+		t.Fatal("From returns the installed package with its settings")
+	}
+}

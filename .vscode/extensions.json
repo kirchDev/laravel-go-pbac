@@ -2,6 +2,7 @@
   "recommendations": [
     "oxc.oxc-vscode",
     "editorconfig.editorconfig",
-    "github.vscode-github-actions"
+    "github.vscode-github-actions",
+    "golang.go"
   ]
 }
