@@ -1,6 +1,6 @@
-// Package pbac is policy-based access control for Laravel applications
-// written in Go: roles, permissions, organisation-scoped authorization and
-// decision traces.
+// Package pbac is policy-based access control for Laravel for Go
+// applications, with roles, permissions, organisation-scoped authorization
+// and decision traces.
 //
 // Install it in bootstrap/app.go:
 //
