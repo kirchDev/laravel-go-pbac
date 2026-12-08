@@ -2,7 +2,7 @@
 
 # The tag release-please cuts is the release: the Go module proxy serves the
 # module straight from it, so there is nothing to publish.
-name: Release Please
+name: Release
 
 on:
   push:

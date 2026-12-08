@@ -18,7 +18,7 @@ type store struct {
 	last        *Decision
 }
 
-// unitStore returns the store of ctx's unit of work. Laravel drops it when
+// unitStore returns the store of ctx's unit of work. Laravel for Go drops it when
 // the unit of work ends, so nothing outlives its request.
 var unitStore = laravel.Once(func(context.Context) (*store, error) {
 	return &store{permissions: map[string]*Permission{}, decisions: map[string]*Decision{}}, nil

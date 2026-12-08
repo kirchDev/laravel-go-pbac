@@ -10,7 +10,7 @@
 [![Go](https://img.shields.io/github/go-mod/go-version/kirchDev/laravel-go-pbac?style=flat-square&color=00add8)](go.mod)
 [![License: MIT](https://img.shields.io/github/license/kirchDev/laravel-go-pbac?style=flat-square&color=10b981)](LICENSE)
 
-**Looking for Laravel (PHP) or Laravel Rust?** → [laravel-pbac](https://github.com/kirchDev/laravel-pbac) · [laravel-rust-pbac](https://github.com/kirchDev/laravel-rust-pbac)
+**Looking for Laravel or Laravel for Rust?** → [laravel-pbac](https://github.com/kirchDev/laravel-pbac) · [laravel-rust-pbac](https://github.com/kirchDev/laravel-rust-pbac)
 
 </div>
 
@@ -108,6 +108,8 @@ pbac.Allows(pbac.WithoutOrganisation(ctx), &user, "admin.impersonate") // global
 
 The organisation is part of the cache key, so a decision made in one organisation is never reused in another. To take the organisation from the request instead of passing it around, set `Config.ResolveOrganisation`, for example to read the tenant your middleware stored in the context.
 
+`pbac.SyncRoles(inOrg, &user, admin)` replaces the user's roles in the active organisation. Global roles and roles in other organisations keep their existing assignments, even when passed explicitly. Calling `pbac.SyncRoles(inOrg, &user)` clears just that organisation's roles. With organisations disabled or no organisation active, a sync replaces all of the user's roles.
+
 <details>
 <summary>Resolving roles by name never crosses scopes</summary>
 
@@ -189,7 +191,7 @@ The package's errors carry an HTTP status (`StatusCode()`): a role or permission
 | A permission                   | All `role_has_permissions` rows referencing it.                             |
 | A host model (e.g. a user) row | **Not** automatic. `model_has_roles` rows on the morph side are orphaned.   |
 
-The host-model side is polymorphic (`model_type` + `model_id`), so no foreign key enforces it. Remove a model's roles with `pbac.SyncRoles(ctx, &user)` when you delete it, or prune them periodically.
+The host-model side is polymorphic (`model_type` + `model_id`), so no foreign key enforces it. Remove all of a model's roles with `pbac.SyncRoles(pbac.WithoutOrganisation(ctx), &user)` when you delete it, or prune them periodically.
 
 ## ⚙️ Configuration
 
