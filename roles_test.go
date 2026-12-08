@@ -43,13 +43,46 @@ func TestRolesAreAssignedRemovedAndSyncedInBulk(t *testing.T) {
 		t.Fatalf("got %v", got)
 	}
 
-	check(t, pbac.SyncRoles(ctx, user, a, c))
+	check(t, pbac.SyncRoles(pbac.WithOrganisation(ctx, 1), user, a, c))
 	if got := roleNames(must(pbac.Roles(ctx, user))); !slices.Equal(got, []string{"a", "c"}) {
 		t.Fatalf("got %v, want sync to drop b", got)
 	}
 	check(t, pbac.SyncRoles(ctx, user))
 	if got := must(pbac.Roles(ctx, user)); len(got) != 0 {
 		t.Fatalf("got %v, want an empty sync to drop every role", got)
+	}
+}
+
+func TestSyncRolesReplacesOnlyTheActiveOrganisationsRoles(t *testing.T) {
+	t.Parallel()
+	ctx := newApp(t, withOrganisations).Context()
+	user := &User{ID: 1}
+	editor := must(pbac.FindOrCreateOrganisationRole(ctx, 1, "editor"))
+	viewer := must(pbac.FindOrCreateOrganisationRole(ctx, 1, "viewer"))
+	owner := must(pbac.FindOrCreateOrganisationRole(ctx, 2, "owner"))
+	check(t, pbac.AssignRole(ctx, user, editor, owner, role(t, ctx, "support")))
+
+	inOne := pbac.WithOrganisation(ctx, 1)
+	check(t, pbac.SyncRoles(inOne, user, viewer))
+	if got := roleNames(must(pbac.Roles(ctx, user))); !slices.Equal(got, []string{"owner", "support", "viewer"}) {
+		t.Fatalf("after scoped sync got %v", got)
+	}
+
+	auditor := must(pbac.FindOrCreateOrganisationRole(ctx, 2, "auditor"))
+	role(t, ctx, "admin")
+	check(t, pbac.SyncRoles(inOne, user, viewer, owner, pbac.RoleKey(auditor.ID), pbac.Global("admin")))
+	if got := roleNames(must(pbac.Roles(ctx, user))); !slices.Equal(got, []string{"owner", "support", "viewer"}) {
+		t.Fatalf("after passing out-of-scope roles got %v", got)
+	}
+
+	check(t, pbac.SyncRoles(inOne, user))
+	if got := roleNames(must(pbac.Roles(ctx, user))); !slices.Equal(got, []string{"owner", "support"}) {
+		t.Fatalf("after clearing organisation 1 got %v", got)
+	}
+
+	check(t, pbac.SyncRoles(pbac.WithoutOrganisation(inOne), user, editor, auditor))
+	if got := roleNames(must(pbac.Roles(ctx, user))); !slices.Equal(got, []string{"auditor", "editor"}) {
+		t.Fatalf("after unscoped sync got %v", got)
 	}
 }
 

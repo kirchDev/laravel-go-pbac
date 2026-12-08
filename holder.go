@@ -32,9 +32,10 @@ func RemoveRole[T any](ctx context.Context, m *T, roles ...RoleRef) error {
 	return From(ctx).remove(ctx, actorOf(m), roles)
 }
 
-// SyncRoles makes the roles m's only ones, in every organisation: it assigns
-// the missing ones and removes every other. Without roles, it removes all of
-// m's roles.
+// SyncRoles replaces m's roles in the active organisation, leaving global
+// and other organisations' assignments alone even if their roles are passed.
+// With organisations disabled or none active, it replaces all of m's roles.
+// Passing no roles clears the assignments in that scope.
 func SyncRoles[T any](ctx context.Context, m *T, roles ...RoleRef) error {
 	return From(ctx).sync(ctx, actorOf(m), roles)
 }
@@ -142,6 +143,18 @@ func (p *PBAC) remove(ctx context.Context, actor Target, roles []RoleRef) error 
 	return err
 }
 
+// syncRoleScope selects the roles whose assignments a sync may change.
+// A nil query means the sync applies to every role.
+func (p *PBAC) syncRoleScope(ctx context.Context) *db.Query {
+	if p.config.OrganisationEnabled {
+		if organisation, ok := CurrentOrganisation(ctx); ok {
+			return p.inScope(db.Table(p.config.Tables.Roles).Select("id"), organisation)
+		}
+	}
+
+	return nil
+}
+
 func (p *PBAC) sync(ctx context.Context, actor Target, roles []RoleRef) error {
 	keys, err := p.resolveKeys(ctx, roles)
 	if err != nil {
@@ -150,6 +163,15 @@ func (p *PBAC) sync(ctx context.Context, actor Target, roles []RoleRef) error {
 
 	err = db.Transaction(ctx, func(ctx context.Context) error {
 		stale := p.assignment(actor, Key{})
+		if scoped := p.syncRoleScope(ctx); scoped != nil {
+			stale = stale.WhereIn(p.config.Columns.RolePivotKey, scoped)
+			if len(keys) > 0 {
+				keys, err = scoped.WhereIn("id", binds(keys)).Pluck[Key](ctx, "id")
+				if err != nil {
+					return err
+				}
+			}
+		}
 		if len(keys) > 0 {
 			stale = stale.WhereNotIn(p.config.Columns.RolePivotKey, binds(keys))
 		}
