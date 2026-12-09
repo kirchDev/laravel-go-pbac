@@ -85,6 +85,29 @@ func TestTheOrderAndDuplicatesOfContextsDoNotMatter(t *testing.T) {
 	}
 }
 
+// Workspace is a context with a field the database never sees.
+type Workspace struct {
+	ID      int64
+	Name    string
+	Visited bool `db:"-"`
+}
+
+func TestCopiesOfOneContextCountOnceWhenTheyStoreTheSame(t *testing.T) {
+	t.Parallel()
+	ctx := newApp(t).Context()
+
+	active := pbac.Contexts(within(t, ctx, &Workspace{ID: 7, Name: "a"}, &Workspace{ID: 7, Name: "a", Visited: true}))
+	if len(active) != 1 || active[0].String() != "workspace:7" {
+		t.Fatalf("got %v, want the one workspace: a field that isn't stored says nothing about the row", active)
+	}
+
+	_, err := pbac.WithContexts(ctx, &Workspace{ID: 7, Name: "a"}, &Workspace{ID: 7, Name: "b", Visited: true})
+	var invalid *pbac.InvalidContextError
+	if !errors.As(err, &invalid) {
+		t.Fatalf("got %v, want an invalid-context error for another stored value", err)
+	}
+}
+
 func TestCopiesOfOneContextThatDifferAreAnError(t *testing.T) {
 	t.Parallel()
 	ctx := newApp(t).Context()

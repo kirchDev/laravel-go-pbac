@@ -91,8 +91,8 @@ func contextSet(contexts []any) ([]Target, error) {
 	return set, nil
 }
 
-// contextOf identifies one context, and returns what a model stores, without
-// its relations, for comparing copies. A *Target stores nothing.
+// contextOf identifies one context, and returns the model itself for
+// comparing copies. A *Target is no model, so it returns none.
 func contextOf(c any) (Target, reflect.Value, error) {
 	var none reflect.Value
 	switch v := c.(type) {
@@ -125,7 +125,7 @@ func contextOf(c any) (Target, reflect.Value, error) {
 
 	target, _, err := bareContext(Target{Type: morphName(value), Key: key})
 
-	return target, model.WithoutRelations(value.Elem()), err
+	return target, value.Elem(), err
 }
 
 func bareContext(target Target) (Target, reflect.Value, error) {
@@ -156,12 +156,29 @@ func morphName(m reflect.Value) string {
 
 // sameCopy reports whether two contexts of one identity are copies of each
 // other: two equal targets, or two models of one type that store the same.
-func sameCopy(a Target, aStored reflect.Value, b Target, bStored reflect.Value) bool {
-	if !aStored.IsValid() || !bStored.IsValid() {
-		return !aStored.IsValid() && !bStored.IsValid() && a == b
+func sameCopy(a Target, aModel reflect.Value, b Target, bModel reflect.Value) bool {
+	if !aModel.IsValid() || !bModel.IsValid() {
+		return !aModel.IsValid() && !bModel.IsValid() && a == b
+	}
+	if aModel.Type() != bModel.Type() {
+		return false
 	}
 
-	return aStored.Type() == bStored.Type() && reflect.DeepEqual(aStored.Interface(), bStored.Interface())
+	// Only the fields mapped to columns are compared. A relation, or a field
+	// the database never sees, differs between two loads of the same row.
+	for _, field := range db.Fields(aModel.Type()) {
+		x, xErr := aModel.FieldByIndexErr(field.Index)
+		y, yErr := bModel.FieldByIndexErr(field.Index)
+		// An error is a nil embedded struct, which holds no value to compare.
+		if (xErr != nil) != (yErr != nil) {
+			return false
+		}
+		if xErr == nil && !reflect.DeepEqual(x.Interface(), y.Interface()) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // Place is where a role lives: among the global roles, or in one context.
