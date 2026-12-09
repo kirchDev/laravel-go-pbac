@@ -568,7 +568,10 @@ func TestATableOfTheApplicationIsNotTakenForAnInterruptedRun(t *testing.T) {
 	t.Parallel()
 	ctx := open(t)
 	run(t, ctx, slices.Concat(plainRoles, permissionsAndAssignments, phpGrants)...)
-	run(t, ctx, `CREATE TABLE policies (id integer primary key autoincrement not null, holder varchar not null, premium integer)`)
+	// It has the columns the policies' index needs, so only its other columns
+	// tell it from a table this migration started.
+	run(t, ctx, `CREATE TABLE policies (id integer primary key autoincrement not null, holder varchar not null,
+		context_type varchar, context_id varchar)`)
 	before := shape(t, ctx)["policies"]
 
 	err := migrate(ctx, migrations.DefaultSchema(), 5)
