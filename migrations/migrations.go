@@ -343,9 +343,13 @@ func alignGrantConstraints(ctx context.Context, s Schema) error {
 }
 
 func createAssignmentLocks(ctx context.Context, s Schema) error {
-	return schema.Create(ctx, s.Tables.AssignmentLocks, func(table *schema.Blueprint) {
-		table.Char("holder").Length(64).Primary()
-	})
+	return newTable{
+		name:    s.Tables.AssignmentLocks,
+		columns: []string{"holder"},
+		define: func(table *schema.Blueprint) {
+			table.Char("holder").Length(64).Primary()
+		},
+	}.create(ctx)
 }
 
 // timestamps adds created_at and updated_at with whole seconds, whatever

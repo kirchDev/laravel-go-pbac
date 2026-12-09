@@ -71,13 +71,26 @@ func scopeRoleAssignmentsToContexts(ctx context.Context, s Schema) error {
 	if err != nil {
 		return err
 	}
-	if leftover {
-		filled, err := db.Table(assignments).WhereRaw("context_type IS NOT NULL OR context_id IS NOT NULL").Exists(ctx)
+	if len(leftover) > 0 {
+		filled := make([]string, len(leftover))
+		for i, column := range leftover {
+			filled[i] = column + " IS NOT NULL"
+		}
+		found, err := db.Table(assignments).WhereRaw(strings.Join(filled, " OR ")).Exists(ctx)
 		if err != nil {
 			return err
 		}
-		if filled {
+		if found {
 			return refuse("pbac: %s holds context columns with values from a development version; restore the backup taken before that version and migrate from there", assignments)
+		}
+		if d == db.SQLite {
+			tooOld, err := older(ctx, 3, 35)
+			if err != nil {
+				return err
+			}
+			if tooOld {
+				return refuse("pbac: upgrade SQLite to 3.35 or later before migrating: the context columns a development version left on %s have to be removed", assignments)
+			}
 		}
 	}
 
@@ -108,11 +121,8 @@ func scopeRoleAssignmentsToContexts(ctx context.Context, s Schema) error {
 		return err
 	}
 
-	if leftover {
-		if err := exec(ctx,
-			fmt.Sprintf("ALTER TABLE %s DROP COLUMN context_type", d.Quote(assignments)),
-			fmt.Sprintf("ALTER TABLE %s DROP COLUMN context_id", d.Quote(assignments)),
-		); err != nil {
+	for _, column := range leftover {
+		if err := exec(ctx, fmt.Sprintf("ALTER TABLE %s DROP COLUMN %s", d.Quote(assignments), column)); err != nil {
 			return err
 		}
 	}
@@ -247,13 +257,26 @@ func conflictingGlobalNames(ctx context.Context, roles, legacy string) ([]string
 	))
 }
 
-func leftoverAssignmentContexts(ctx context.Context, assignments string) (bool, error) {
+// leftoverAssignmentContexts lists the context columns the assignments still
+// have. A run that stopped between dropping the two has left one of them.
+func leftoverAssignmentContexts(ctx context.Context, assignments string) ([]string, error) {
 	unique, err := schema.HasIndex(ctx, assignments, assignmentUnique)
 	if err != nil || unique {
-		return false, err
+		return nil, err
 	}
 
-	return schema.HasColumns(ctx, assignments, "context_type", "context_id")
+	var leftover []string
+	for _, column := range []string{"context_type", "context_id"} {
+		present, err := schema.HasColumn(ctx, assignments, column)
+		if err != nil {
+			return nil, err
+		}
+		if present {
+			leftover = append(leftover, column)
+		}
+	}
+
+	return leftover, nil
 }
 
 // relocateLegacyColumn makes room for the context columns where the

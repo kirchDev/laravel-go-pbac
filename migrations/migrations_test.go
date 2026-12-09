@@ -488,3 +488,116 @@ func TestAnInterruptedUpgradeCanBeRunAgain(t *testing.T) {
 		})
 	}
 }
+
+// A step that stopped on a database that commits every schema statement on
+// its own: the statements bring a finished upgrade back to what the stopped
+// run had done, and forgotten names the migrations it had not recorded yet.
+func TestAnUpgradeInterruptedInALaterStepCanBeRunAgain(t *testing.T) {
+	t.Parallel()
+	want := fresh(t)
+	const locks, policies = "0001_01_01_000009_create_assignment_locks", "0001_01_01_000010_create_policies"
+
+	for name, tc := range map[string]struct {
+		before    []string
+		undone    []string
+		forgotten []string
+	}{
+		"after removing the first leftover context column of the assignments": {
+			before: []string{
+				`DROP INDEX model_has_roles_role_model_unique`,
+				`ALTER TABLE model_has_roles ADD COLUMN context_id varchar`,
+			},
+		},
+		"after creating the table of the assignment locks": {
+			undone:    []string{`DROP TABLE policy_has_permissions`, `DROP TABLE policies`},
+			forgotten: []string{locks, policies},
+		},
+		"after creating the policies without their index": {
+			undone:    []string{`DROP TABLE policy_has_permissions`, `DROP INDEX pbac_policy_context_index`},
+			forgotten: []string{policies},
+		},
+		"after creating the policies' permissions without their foreign keys": {
+			undone: []string{
+				`DROP TABLE policy_has_permissions`,
+				`CREATE TABLE policy_has_permissions (policy_id integer not null, permission_id integer not null, primary key (policy_id, permission_id))`,
+			},
+			forgotten: []string{policies},
+		},
+		"after creating the policies' permissions with one foreign key": {
+			undone: []string{
+				`DROP TABLE policy_has_permissions`,
+				`CREATE TABLE policy_has_permissions (policy_id integer not null, permission_id integer not null,
+					foreign key(policy_id) references policies(id) on delete cascade, primary key (policy_id, permission_id))`,
+			},
+			forgotten: []string{policies},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := open(t)
+			run(t, ctx, slices.Concat(plainRoles, permissionsAndAssignments, phpGrants)...)
+			run(t, ctx, `INSERT INTO roles (id, name) VALUES (3, 'support')`,
+				`INSERT INTO model_has_roles (role_id, model_type, model_id) VALUES (3, 'user', 1)`)
+			run(t, ctx, tc.before...)
+			if len(tc.undone)+len(tc.forgotten) > 0 {
+				if err := migrate(ctx, migrations.DefaultSchema(), 5); err != nil {
+					t.Fatal(err)
+				}
+				run(t, ctx, tc.undone...)
+				if _, err := db.Table("migrations").WhereIn("migration", tc.forgotten).Delete(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if err := migrate(ctx, migrations.DefaultSchema(), 5); err != nil {
+				t.Fatal(err)
+			}
+
+			assertSameShape(t, shape(t, ctx), want)
+			if recorded, err := db.Table("migrations").Count(ctx); err != nil || recorded != 6 {
+				t.Fatalf("%d migrations are recorded as run (%v), want the six of the upgrade", recorded, err)
+			}
+			if found, err := db.Table("model_has_roles").WhereEq("role_id", 3).Exists(ctx); err != nil || !found {
+				t.Fatalf("the assignment of role 3 is gone (%v)", err)
+			}
+		})
+	}
+}
+
+func TestATableOfTheApplicationIsNotTakenForAnInterruptedRun(t *testing.T) {
+	t.Parallel()
+	ctx := open(t)
+	run(t, ctx, slices.Concat(plainRoles, permissionsAndAssignments, phpGrants)...)
+	run(t, ctx, `CREATE TABLE policies (id integer primary key autoincrement not null, holder varchar not null, premium integer)`)
+	before := shape(t, ctx)["policies"]
+
+	err := migrate(ctx, migrations.DefaultSchema(), 5)
+	if err == nil || !strings.Contains(err.Error(), "0001_01_01_000010_create_policies") {
+		t.Fatalf("got %v, want the policies migration to fail on the application's table", err)
+	}
+	if got := shape(t, ctx)["policies"]; !slices.Equal(got, before) {
+		t.Fatalf("the application's table changed:\n got  %v\n want %v", got, before)
+	}
+}
+
+// Not parallel: it replaces the version the migrations read from the server.
+func TestAnOldSQLiteRefusesBeforeAnAssignmentColumnHasToGo(t *testing.T) {
+	migrations.StubServerVersion(t, 3, 34, 1)
+	ctx := open(t)
+	run(t, ctx, slices.Concat(plainRoles, permissionsAndAssignments, phpGrants, []string{
+		`DROP INDEX model_has_roles_role_model_unique`,
+		`ALTER TABLE model_has_roles ADD COLUMN context_type varchar`,
+		`ALTER TABLE model_has_roles ADD COLUMN context_id varchar`,
+	})...)
+	before := shape(t, ctx)
+
+	err := migrate(ctx, migrations.DefaultSchema(), 5)
+	var refused *migrations.UpgradeError
+	if !errors.As(err, &refused) || !strings.Contains(err.Error(), "upgrade SQLite to 3.35 or later") || !strings.Contains(err.Error(), "model_has_roles") {
+		t.Fatalf("got %v, want a refusal that names SQLite 3.35 and the assignments", err)
+	}
+	assertSameShape(t, shape(t, ctx), before)
+	if applied, err := db.Table("migrations").Count(ctx); err != nil || applied != 0 {
+		t.Fatalf("%d migrations are recorded as run (%v), want none", applied, err)
+	}
+}
