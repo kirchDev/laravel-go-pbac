@@ -53,8 +53,53 @@ func withConfig(change func(cfg *pbac.Config)) laraveltest.Option {
 	})
 }
 
-// withOrganisations turns organisations on.
-var withOrganisations = withConfig(func(cfg *pbac.Config) { cfg.OrganisationEnabled = true })
+// Team is a context; its morph type is team.
+type Team struct {
+	ID   int64
+	Name string
+}
+
+// Project is a record that belongs to the teams it lists; a nil list is a
+// project that belongs to none.
+type Project struct {
+	ID    int64
+	Teams []int64
+}
+
+func (p Project) PBACContexts() []any {
+	contexts := make([]any, len(p.Teams))
+	for i, id := range p.Teams {
+		contexts[i] = &Team{ID: id}
+	}
+
+	return contexts
+}
+
+// within returns ctx with contexts as the active contexts.
+func within(t testing.TB, ctx context.Context, contexts ...any) context.Context {
+	t.Helper()
+
+	return must(pbac.WithContexts(ctx, contexts...))
+}
+
+// teamRole finds or creates the role name of team and grants it permissions.
+func teamRole(t testing.TB, ctx context.Context, team int64, name string, permissions ...string) pbac.Role {
+	t.Helper()
+	r := must(pbac.FindOrCreateRoleIn(ctx, pbac.In(&Team{ID: team}), name))
+	for _, permission := range permissions {
+		check(t, r.GivePermissionTo(ctx, permission))
+	}
+
+	return r
+}
+
+// hold assigns roles to user, each in the place it lives in.
+func hold(t testing.TB, ctx context.Context, user *User, roles ...pbac.Role) {
+	t.Helper()
+	for _, r := range roles {
+		check(t, pbac.AssignRoleIn(ctx, r.Place(), user, r))
+	}
+}
 
 // must returns v, or panics with err, which fails the test with the stack
 // of the call that failed.

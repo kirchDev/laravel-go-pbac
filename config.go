@@ -1,7 +1,6 @@
 package pbac
 
 import (
-	"context"
 	"fmt"
 	"log/slog"
 
@@ -14,17 +13,16 @@ import (
 // switches; an application changes the rest in a function it passes to [New]:
 //
 //	pbac.New(func(cfg *pbac.Config) {
-//		cfg.OrganisationEnabled = true
 //		cfg.Keys.ModelMorph = pbac.KeyUUID
+//		cfg.Tables.Roles = "pbac_roles"
 //	})
 //
 // Table names, column names and key types shape the migrations, so set them
 // before migrating.
 type Config struct {
-	// Schema holds the table names, column names and key types, and
-	// OrganisationEnabled, which lets roles belong to an organisation; a role
-	// without one is global. PBAC_ORGANISATION_ENABLED sets it, and it is off
-	// unless set.
+	// Schema holds the table names, column names and key types, and Upgrade,
+	// which only the migration of a database that had organisation roles
+	// reads.
 	migrations.Schema
 
 	// ManageExistingPermissionsOnly leaves an ability that no permission row
@@ -57,10 +55,6 @@ type Config struct {
 	// for the deployment that migrates, then off again.
 	// PBAC_ENABLE_SPATIE_MIGRATION_COMMAND sets it, and it is off unless set.
 	SpatieMigrationCommand bool
-	// ResolveOrganisation returns the active organisation for a context that
-	// [WithOrganisation] and [WithoutOrganisation] didn't scope, such as one
-	// read from the request's route. Left nil, such a context has none.
-	ResolveOrganisation func(ctx context.Context) (organisation any, ok bool)
 }
 
 // LogOn picks which decisions are logged.
@@ -91,11 +85,8 @@ func parseLevel(value string) (slog.Level, error) {
 
 // configFromEnv reads the settings from env, with the default schema.
 func configFromEnv(env *config.Env) Config {
-	schema := migrations.DefaultSchema()
-	schema.OrganisationEnabled = env.Bool("PBAC_ORGANISATION_ENABLED", false)
-
 	cfg := Config{
-		Schema:                        schema,
+		Schema:                        migrations.DefaultSchema(),
 		ManageExistingPermissionsOnly: env.Bool("PBAC_MANAGE_EXISTING_PERMISSIONS_ONLY", true),
 		FallbackToPolicies:            env.Bool("PBAC_FALLBACK_TO_POLICIES", true),
 		LogDecisions:                  env.Bool("PBAC_TRACE_LOG", false),
@@ -125,18 +116,17 @@ func (cfg *Config) validate() error {
 	}
 
 	tables := map[string]bool{}
-	for _, identifier := range cfg.identifiers()[:4] {
+	for _, identifier := range cfg.identifiers()[:tableCount] {
 		tables[identifier.value] = true
 	}
-	if len(tables) < 4 {
+	if len(tables) < tableCount {
 		return &ConfigError{Setting: "Tables", Reason: "every table needs a name of its own"}
 	}
 
 	for setting, kind := range map[string]KeyType{
-		"Keys.Primary":      cfg.Keys.Primary,
-		"Keys.ModelMorph":   cfg.Keys.ModelMorph,
-		"Keys.TargetMorph":  cfg.Keys.TargetMorph,
-		"Keys.Organisation": cfg.Keys.Organisation,
+		"Keys.Primary":     cfg.Keys.Primary,
+		"Keys.ModelMorph":  cfg.Keys.ModelMorph,
+		"Keys.TargetMorph": cfg.Keys.TargetMorph,
 	} {
 		if !kind.Valid() {
 			return &ConfigError{Setting: setting, Reason: fmt.Sprintf("%q is not one of id, uuid and ulid", kind)}
@@ -158,6 +148,9 @@ type identifier struct {
 	value   string
 }
 
+// tableCount is the number of tables, which [Config.identifiers] lists first.
+const tableCount = 7
+
 // identifiers lists every configured table and column name, tables first,
 // each with the setting it comes from.
 func (cfg *Config) identifiers() []identifier {
@@ -166,11 +159,14 @@ func (cfg *Config) identifiers() []identifier {
 		{"Tables.Permissions", cfg.Tables.Permissions},
 		{"Tables.RoleHasPermissions", cfg.Tables.RoleHasPermissions},
 		{"Tables.ModelHasRoles", cfg.Tables.ModelHasRoles},
+		{"Tables.Policies", cfg.Tables.Policies},
+		{"Tables.PolicyHasPermissions", cfg.Tables.PolicyHasPermissions},
+		{"Tables.AssignmentLocks", cfg.Tables.AssignmentLocks},
 		{"Columns.RolePivotKey", cfg.Columns.RolePivotKey},
 		{"Columns.PermissionPivotKey", cfg.Columns.PermissionPivotKey},
 		{"Columns.ModelMorphKey", cfg.Columns.ModelMorphKey},
 		{"Columns.TargetMorphKey", cfg.Columns.TargetMorphKey},
-		{"Columns.OrganisationForeignKey", cfg.Columns.OrganisationForeignKey},
+		{"Upgrade.OrganisationColumn", cfg.Upgrade.OrganisationColumn},
 	}
 }
 

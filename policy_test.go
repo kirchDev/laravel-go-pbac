@@ -53,7 +53,7 @@ func TestAbilityOrFallsBackUntilPBACManagesTheAbility(t *testing.T) {
 	// Once the permission exists, PBAC decides, and ownership alone no longer
 	// counts.
 	editor := role(t, ctx, "editor", "posts.update")
-	check(t, pbac.AssignRole(ctx, other, editor))
+	check(t, pbac.AssignRoleIn(ctx, pbac.Global(), other, editor))
 	if err := auth.AuthorizeFor(other, UpdatePost(ctx, post, owner.ID)); err != nil {
 		t.Fatalf("got %v, want the editor allowed by PBAC", err)
 	}
@@ -76,7 +76,7 @@ func TestAbilityDeniesWhatPBACDoesNotManage(t *testing.T) {
 
 	publisher := must(pbac.FindOrCreateRole(ctx, "publisher"))
 	check(t, publisher.GivePermissionTo(ctx, "posts.publish", pbac.TargetOf(post)))
-	check(t, pbac.AssignRole(ctx, user, publisher))
+	check(t, pbac.AssignRoleIn(ctx, pbac.Global(), user, publisher))
 	if ok := must(auth.Allows(user, PublishPost(ctx, post))); !ok {
 		t.Fatal("the targeted grant allows publishing this post")
 	}
@@ -99,7 +99,7 @@ func TestTheFallbackCanBeTurnedOff(t *testing.T) {
 		t.Fatalf("got %v, want the unmanaged ability denied", err)
 	}
 
-	check(t, pbac.AssignRole(ctx, owner, role(t, ctx, "editor", "posts.update")))
+	check(t, pbac.AssignRoleIn(ctx, pbac.Global(), owner, role(t, ctx, "editor", "posts.update")))
 	if err := auth.AuthorizeFor(owner, UpdatePost(ctx, post, owner.ID)); err != nil {
 		t.Fatalf("got %v, want PBAC-managed abilities still granted", err)
 	}
@@ -124,6 +124,6 @@ func TestADenialReachesTheBrowserAsA403(t *testing.T) {
 
 	client.Get("/posts/1/publish").AssertForbidden()
 
-	check(t, pbac.AssignRole(ctx, &User{ID: 1}, role(t, ctx, "publisher", "posts.publish")))
+	check(t, pbac.AssignRoleIn(ctx, pbac.Global(), &User{ID: 1}, role(t, ctx, "publisher", "posts.publish")))
 	client.Get("/posts/1/publish").AssertOK().AssertSee("published")
 }

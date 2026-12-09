@@ -3,9 +3,13 @@ package pbac
 import (
 	"context"
 	"log/slog"
+	"slices"
+	"strconv"
+	"strings"
 
 	"go.laravel.com/auth"
 	"go.laravel.com/config"
+	"go.laravel.com/db"
 )
 
 // Inspect decides whether actor may use ability, for every model or on
@@ -14,7 +18,11 @@ import (
 // It returns a nil Decision when no permission is named ability and
 // [Config.ManageExistingPermissionsOnly] is on: PBAC doesn't manage that
 // ability, so the caller's own rules decide. Within a unit of work, a repeated
-// check is answered from memory.
+// check is answered from memory, except inside a database transaction.
+//
+// Roles of the active contexts count beside the global ones, see
+// [WithContexts]. When target names its contexts, see [HasContexts], a role
+// of a context counts only if the record names that context too.
 func Inspect[A any](ctx context.Context, actor *A, ability string, target ...Target) (*Decision, error) {
 	return From(ctx).inspect(ctx, actorOf(actor), ability, first(target))
 }
@@ -94,11 +102,20 @@ func TraceRedacted(ctx context.Context) bool {
 }
 
 func (p *PBAC) inspect(ctx context.Context, actor Target, ability string, target *Target) (*Decision, error) {
+	contexts, err := countingContexts(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+
 	s := storeOf(ctx)
 	redacted := TraceRedacted(ctx)
-	key := p.cacheKey(ctx, actor, ability, target)
+	// Inside a transaction a remembered decision may predate a write the
+	// transaction has made, and a fresh one may rest on a write it is about to
+	// undo, so nothing is answered from memory and nothing is remembered.
+	remember := !db.InTransaction(ctx)
+	key := cacheKey(ctx, actor, ability, target)
 
-	if decision, ok := s.decision(key); ok {
+	if decision, ok := s.decision(key); ok && remember {
 		if decision != nil {
 			decision = decision.withRedaction(redacted)
 		}
@@ -107,21 +124,47 @@ func (p *PBAC) inspect(ctx context.Context, actor Target, ability string, target
 		return decision, nil
 	}
 
-	decision, err := p.decide(ctx, actor, ability, target)
+	decision, err := p.decide(ctx, actor, ability, target, contexts)
 	if err != nil {
 		return nil, err
 	}
 	if decision != nil {
 		decision.trace.redacted = redacted
 	}
-	s.rememberDecision(key, decision)
+	if remember {
+		s.rememberDecision(key, decision)
+	}
 	s.remember(decision)
 	p.log(ctx, actor, ability, decision)
 
 	return decision, nil
 }
 
-func (p *PBAC) decide(ctx context.Context, actor Target, ability string, target *Target) (*Decision, error) {
+// countingContexts returns the contexts whose roles count in a check on
+// target: the active ones, and of those only the ones a record names when it
+// names its contexts.
+func countingContexts(ctx context.Context, target *Target) ([]Target, error) {
+	active := activeContexts(ctx)
+	if target == nil || target.declared == nil {
+		return active, nil
+	}
+	if target.declared.err != nil {
+		return nil, target.declared.err
+	}
+
+	var counting []Target
+	for _, c := range active {
+		if slices.ContainsFunc(target.declared.contexts, func(named Target) bool {
+			return named.Type == c.Type && named.Key.String() == c.Key.String()
+		}) {
+			counting = append(counting, c)
+		}
+	}
+
+	return counting, nil
+}
+
+func (p *PBAC) decide(ctx context.Context, actor Target, ability string, target *Target, contexts []Target) (*Decision, error) {
 	var trace Trace
 
 	permission, err := p.findPermission(ctx, ability)
@@ -137,13 +180,23 @@ func (p *PBAC) decide(ctx context.Context, actor Target, ability string, target 
 		return &Decision{reason: ReasonPermissionNotFound, trace: trace}, nil
 	}
 
-	allowed, err := p.actorHasPermission(ctx, actor, permission.ID, target)
+	role, err := p.grantingRole(ctx, actor, permission.ID, target, contexts)
 	if err != nil {
 		return nil, err
 	}
-	trace.add("role_permission_query", Field{"allowed", allowed}, Field{"targeted", target != nil})
+	if role != nil {
+		// The context says where the access came from; both fields are empty
+		// for a global role.
+		trace.add("role_permission_grant",
+			Field{"role_id", role.ID.String()},
+			Field{"role", role.Name},
+			Field{"context_type", role.ContextType},
+			Field{"context_id", role.ContextID},
+		)
+	}
+	trace.add("role_permission_query", Field{"allowed", role != nil}, Field{"targeted", target != nil})
 
-	if allowed {
+	if role != nil {
 		trace.add("role_permission_allowed")
 
 		return &Decision{allowed: true, reason: ReasonRolePermissionAllowed, trace: trace}, nil
@@ -153,19 +206,46 @@ func (p *PBAC) decide(ctx context.Context, actor Target, ability string, target 
 	return &Decision{reason: ReasonNoMatchingRolePermission, trace: trace}, nil
 }
 
-// cacheKey is everything a decision depends on. The organisation is part of
-// it, so a decision made in one organisation is never reused in another.
-func (p *PBAC) cacheKey(ctx context.Context, actor Target, ability string, target *Target) string {
-	key := actor.String() + "\x00" + ability + "\x00"
-	if organisation, ok := CurrentOrganisation(ctx); ok {
-		key += organisation.String()
+// cacheKey is everything a decision depends on. The active contexts are part
+// of it, so a decision made in one set of contexts is never reused in
+// another, and so is what the record says about its contexts: a record that
+// names none is not one that says nothing.
+func cacheKey(ctx context.Context, actor Target, ability string, target *Target) string {
+	var key strings.Builder
+	// Each part carries its length, so no value can run into the next one.
+	part := func(s string) {
+		key.WriteString(strconv.Itoa(len(s)))
+		key.WriteByte(':')
+		key.WriteString(s)
 	}
-	key += "\x00"
-	if target != nil {
-		key += target.String()
+	set := func(contexts []Target) {
+		key.WriteString(strconv.Itoa(len(contexts)))
+		key.WriteByte('[')
+		for _, c := range contexts {
+			part(c.Type)
+			part(c.Key.String())
+		}
+		key.WriteByte(']')
 	}
 
-	return key
+	part(actor.Type)
+	part(actor.Key.String())
+	part(ability)
+	set(activeContexts(ctx))
+	switch {
+	case target == nil:
+		key.WriteByte('-')
+	case target.declared == nil:
+		part(target.Type)
+		part(target.Key.String())
+		key.WriteByte('*')
+	default:
+		part(target.Type)
+		part(target.Key.String())
+		set(target.declared.contexts)
+	}
+
+	return key.String()
 }
 
 // log writes a fresh decision to the application's log when the settings ask
@@ -176,16 +256,17 @@ func (p *PBAC) log(ctx context.Context, actor Target, ability string, decision *
 		return
 	}
 
-	var organisation any
-	if key, ok := CurrentOrganisation(ctx); ok {
-		organisation = key.String()
+	active := activeContexts(ctx)
+	contexts := make([]string, len(active))
+	for i, c := range active {
+		contexts[i] = c.String()
 	}
 	slog.Default().Log(ctx, cfg.LogLevel, "pbac.decision",
 		"allowed", decision.Allowed(),
 		"reason", decision.Reason(),
 		"ability", ability,
 		"actor", actor.String(),
-		"organisation_id", organisation,
+		"contexts", contexts,
 		"trace", decision.Trace().Formatted(),
 	)
 }
