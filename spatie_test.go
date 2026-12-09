@@ -781,6 +781,55 @@ func TestARoleCopiedUnderAnotherSpellingOfItsKey(t *testing.T) {
 	})
 }
 
+// A source whose key columns ignore case may spell a key one way on the role
+// or permission and another way on the rows that refer to it.
+func TestGrantsAndAssignmentsFollowTheKeysTheSourceHoldsEqual(t *testing.T) {
+	t.Parallel()
+	client := newApp(t, withConfig(func(cfg *pbac.Config) {
+		cfg.Tables = pbacTables()
+		cfg.Keys.Primary = pbac.KeyUUID
+	}))
+	ctx := client.Context()
+	spatieTables(t, ctx, func(table *schema.Blueprint, name string) { table.String(name).Collation("nocase") })
+	seedTextKeys(t, ctx)
+	must(db.Exec(ctx, "UPDATE role_has_permissions SET role_id = UPPER(role_id)"))
+	must(db.Exec(ctx, "UPDATE model_has_roles SET role_id = UPPER(role_id)"))
+	// A second editor of team 7 grants the same as the first, whose grant
+	// spells the permission's key the other way.
+	second := "0190c3e2-7b3a-7cc0-8f00-0000000000b3"
+	check(t, db.Table("roles").Insert(ctx, db.Values{"id": second, "team_id": 7, "name": "editor", "guard_name": "web"}))
+	check(t, db.Table("role_has_permissions").Insert(ctx,
+		db.Values{"permission_id": strings.ToUpper(textKeys["posts.update"]), "role_id": second},
+	))
+
+	result := must(pbac.MigrateFromSpatie(ctx, options(withTeams)))
+	if want := (pbac.SpatieResult{Permissions: 2, Roles: 3, RolePermissions: 3, RoleAssignments: 3, Committed: true}); result != want {
+		t.Fatalf("got %+v, want %+v", result, want)
+	}
+
+	// Every row names its role by the key the role itself has.
+	client.AssertDatabaseHas("pbac_roles", db.Values{"id": textKeys["editor"], "name": "editor", "context_type": "team", "context_id": "7"}).
+		AssertDatabaseCount("pbac_roles", 3).
+		AssertDatabaseCount("pbac_role_has_permissions", 3).
+		AssertDatabaseHas("pbac_model_has_roles", db.Values{"role_id": textKeys["editor"], "model_type": "user", "model_id": 10}).
+		AssertDatabaseHas("pbac_model_has_roles", db.Values{"role_id": textKeys["support"], "model_type": "user", "model_id": 11}).
+		AssertDatabaseCount("pbac_model_has_roles", 3)
+
+	seven := within(t, ctx, &Team{ID: 7})
+	if !allows(t, seven, &User{ID: 10}, "posts.update") || !allows(t, ctx, &User{ID: 11}, "posts.delete") {
+		t.Fatal("the grants and assignments followed the roles")
+	}
+	if !allows(t, seven, &User{ID: 12}, "posts.delete") || allows(t, ctx, &User{ID: 12}, "posts.delete") {
+		t.Fatal("a global role held in team 7 counts in team 7 only")
+	}
+
+	// A second run finds every role with the grants it expects.
+	must(pbac.MigrateFromSpatie(ctx, options(withTeams)))
+	client.AssertDatabaseCount("pbac_roles", 3).
+		AssertDatabaseCount("pbac_role_has_permissions", 3).
+		AssertDatabaseCount("pbac_model_has_roles", 3)
+}
+
 func TestDirectPermissionsCollapseIntoARolePerModel(t *testing.T) {
 	t.Parallel()
 	client := spatieApp(t)

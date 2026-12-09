@@ -660,13 +660,15 @@ func (r *spatieRun) place(name string, team any) db.Values {
 }
 
 // sourceGrants returns the source permissions each source role grants,
-// sorted.
+// sorted. Roles and permissions go by the keys they have themselves: a grant
+// may spell a key another way where the source holds both spellings equal.
 func (r *spatieRun) sourceGrants(ctx context.Context) (map[string][]Key, error) {
 	source := r.options.Source
 	links, err := db.Table(source.RoleHasPermissions+" as pivot").
+		Join(source.Roles+" as source_role", "source_role.id", "=", "pivot.role_id").
 		Join(source.Permissions+" as permission", "permission.id", "=", "pivot.permission_id").
-		Select("pivot.role_id", "pivot.permission_id").
-		OrderBy("pivot.permission_id").
+		Select("source_role.id as role_id", "permission.id as permission_id").
+		OrderBy("permission.id").
 		Get[spatieLink](ctx)
 	if err != nil {
 		return nil, err
@@ -1054,20 +1056,31 @@ func (r *spatieRun) alignRoleSequence(ctx context.Context) error {
 	return err
 }
 
-func (r *spatieRun) links(ctx context.Context, table string, columns ...string) ([]spatieLink, error) {
+// roleLinks reads the rows of table that refer to a source role, each under
+// the key the role itself has: the source's key column decides which role a
+// row means, whatever spelling the row has.
+func (r *spatieRun) roleLinks(ctx context.Context, table string, columns ...string) ([]spatieLink, error) {
 	hasTeam, err := r.hasTeamColumn(ctx, table)
 	if err != nil {
 		return nil, err
 	}
+	selected := []string{"source_role.id as role_id"}
+	for _, column := range columns {
+		selected = append(selected, "pivot."+column)
+	}
 	if hasTeam {
-		columns = append(columns, r.options.TeamColumn+" as team")
+		selected = append(selected, "pivot."+r.options.TeamColumn+" as team")
 	}
 
-	return db.Table(table).Select(columns...).OrderBy(columns[0]).Get[spatieLink](ctx)
+	return db.Table(table+" as pivot").
+		Join(r.options.Source.Roles+" as source_role", "source_role.id", "=", "pivot.role_id").
+		Select(selected...).
+		OrderBy("source_role.id").
+		Get[spatieLink](ctx)
 }
 
 func (r *spatieRun) migrateRolePermissions(ctx context.Context) (int, error) {
-	links, err := r.links(ctx, r.options.Source.RoleHasPermissions, "role_id", "permission_id")
+	links, err := r.roleLinks(ctx, r.options.Source.RoleHasPermissions, "permission_id")
 	if err != nil {
 		return 0, err
 	}
@@ -1119,7 +1132,7 @@ func (r *spatieRun) importAssignment(ctx context.Context, role any, link spatieL
 }
 
 func (r *spatieRun) migrateRoleAssignments(ctx context.Context) (int, error) {
-	links, err := r.links(ctx, r.options.Source.ModelHasRoles, "role_id", "model_type", "model_id")
+	links, err := r.roleLinks(ctx, r.options.Source.ModelHasRoles, "model_type", "model_id")
 	if err != nil {
 		return 0, err
 	}
