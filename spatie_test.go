@@ -713,6 +713,74 @@ func TestKeysThePBACRolesCannotHoldStopARunWithTeams(t *testing.T) {
 	}
 }
 
+// keysIgnoringCase makes the PBAC roles compare their keys without case, as a
+// UUID column of PostgreSQL and the default collations of MySQL and MariaDB do.
+func keysIgnoringCase() laraveltest.Option {
+	return laraveltest.OptionFunc(func(_ testing.TB, options *laravel.Options) {
+		options.Migrations = append(options.Migrations, db.Migration{
+			Name: "9999_01_01_000001_compare_role_keys_without_case",
+			Run: func(ctx context.Context) error {
+				return schema.Alter(ctx, "pbac_roles", func(table *schema.Blueprint) {
+					table.UUID("id").Collation("nocase").Change()
+				})
+			},
+		})
+	})
+}
+
+func TestARoleCopiedUnderAnotherSpellingOfItsKey(t *testing.T) {
+	t.Parallel()
+	upper := strings.ToUpper(textKeys["editor"])
+	// Team 7's editor as an earlier run copied it, grant included, but under
+	// the upper-case spelling of its key.
+	setUp := func(t *testing.T, with ...laraveltest.Option) *laraveltest.Client {
+		t.Helper()
+		client := newApp(t, append([]laraveltest.Option{withConfig(func(cfg *pbac.Config) {
+			cfg.Tables = pbacTables()
+			cfg.Keys.Primary = pbac.KeyUUID
+		})}, with...)...)
+		ctx := client.Context()
+		spatieTables(t, ctx, func(table *schema.Blueprint, name string) { table.UUID(name) })
+		seedTextKeys(t, ctx)
+		permission := "0190c3e2-7b3a-7cc0-8f00-0000000000c1"
+		check(t, db.Table("pbac_permissions").Insert(ctx, db.Values{"id": permission, "name": "posts.update"}))
+		check(t, db.Table("pbac_roles").Insert(ctx, db.Values{"id": upper, "name": "editor", "context_type": "team", "context_id": "7"}))
+		check(t, db.Table("pbac_role_has_permissions").Insert(ctx, db.Values{"role_id": upper, "permission_id": permission}))
+
+		return client
+	}
+
+	t.Run("is another role where the keys tell the spellings apart", func(t *testing.T) {
+		t.Parallel()
+		client := setUp(t)
+
+		_, err := pbac.MigrateFromSpatie(client.Context(), options(withTeams))
+
+		var spatie *pbac.SpatieError
+		if want := "conflicting roles: editor"; !errors.As(err, &spatie) || !strings.Contains(err.Error(), want) {
+			t.Fatalf("got %v, want an aborted run containing %q: no role has the key the source role would keep", err, want)
+		}
+		client.AssertDatabaseCount("pbac_roles", 1).
+			AssertDatabaseCount("pbac_permissions", 1).
+			AssertDatabaseCount("pbac_role_has_permissions", 1).
+			AssertDatabaseEmpty("pbac_model_has_roles")
+	})
+
+	t.Run("is the same role where the keys hold the spellings equal", func(t *testing.T) {
+		t.Parallel()
+		client := setUp(t, keysIgnoringCase())
+		ctx := client.Context()
+
+		must(pbac.MigrateFromSpatie(ctx, options(withTeams)))
+
+		client.AssertDatabaseHas("pbac_roles", db.Values{"id": textKeys["editor"], "name": "editor", "context_type": "team", "context_id": "7"}).
+			AssertDatabaseCount("pbac_roles", 3)
+		if !allows(t, within(t, ctx, &Team{ID: 7}), &User{ID: 10}, "posts.update") {
+			t.Fatal("the assignment followed the role that was already there")
+		}
+	})
+}
+
 func TestDirectPermissionsCollapseIntoARolePerModel(t *testing.T) {
 	t.Parallel()
 	client := spatieApp(t)

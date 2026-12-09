@@ -836,8 +836,14 @@ func (r *spatieRun) planRoles(ctx context.Context) ([]string, error) {
 			if err != nil {
 				return nil, err
 			}
-			// A UUID column may hand a key back in another case than it took.
-			if (taken || existing != nil) && !strings.EqualFold(fmt.Sprint(existing), kept.String()) {
+			// The key column of the PBAC roles says whether the role of that
+			// name is the one under the kept key: it may hand a key back in
+			// another spelling than it took, or tell the two spellings apart.
+			same, err := matching(db.Table(cfg.Tables.Roles), r.place(group.name, group.team)).WhereEq("id", kept.bind()).Exists(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if (taken || existing != nil) && !same {
 				conflicts = append(conflicts, group.name)
 			}
 		}
