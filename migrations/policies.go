@@ -18,7 +18,15 @@ func createPolicies(ctx context.Context, s Schema) error {
 		return err
 	}
 
-	err = createTable(ctx, s.Tables.Policies, []key{{name: "id", kind: s.Keys.Primary}}, func(table *schema.Blueprint) {
+	// The new keys take the type the permissions' ids have. On MariaDB that
+	// is its UUID type only where the ids already are of it: a table from
+	// before stores them as text, which a UUID column can't reference.
+	kind := s.Keys.Primary
+	if parent != nil && parent.Type != "uuid" {
+		kind = ""
+	}
+
+	err = createTable(ctx, s.Tables.Policies, []key{{name: "id", kind: kind}}, func(table *schema.Blueprint) {
 		if s.Keys.Primary == UUID || s.Keys.Primary == ULID {
 			referencingKey(table, "id", s.Keys.Primary, parent).Primary()
 		} else {
@@ -43,7 +51,7 @@ func createPolicies(ctx context.Context, s Schema) error {
 		return err
 	}
 
-	keys := []key{{name: policy, kind: s.Keys.Primary}, {name: permission, kind: s.Keys.Primary}}
+	keys := []key{{name: policy, kind: kind}, {name: permission, kind: kind}}
 
 	return createTable(ctx, s.Tables.PolicyHasPermissions, keys, func(table *schema.Blueprint) {
 		referencingKey(table, policy, s.Keys.Primary, parent)
