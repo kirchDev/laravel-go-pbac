@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	laravel "go.laravel.com"
 	"go.laravel.com/db"
 	"go.laravel.com/laraveltest"
 	"go.laravel.com/schema"
@@ -30,39 +31,46 @@ func spatieApp(t *testing.T, with ...laraveltest.Option) *laraveltest.Client {
 	t.Helper()
 	with = append([]laraveltest.Option{withConfig(func(cfg *pbac.Config) { cfg.Tables = pbacTables() })}, with...)
 	client := newApp(t, with...)
-	ctx := client.Context()
+	spatieTables(t, client.Context(), func(table *schema.Blueprint, name string) { table.BigInteger(name) })
 
+	return client
+}
+
+// spatieTables creates spatie's tables, whose roles and permissions have a
+// key of the type key adds.
+func spatieTables(t *testing.T, ctx context.Context, key func(table *schema.Blueprint, name string)) {
+	t.Helper()
 	check(t, schema.Create(ctx, "permissions", func(table *schema.Blueprint) {
-		table.ID()
+		key(table, "id")
 		table.String("name")
 		table.String("guard_name")
 		table.Timestamps()
+		table.Primary("id")
 	}))
 	check(t, schema.Create(ctx, "roles", func(table *schema.Blueprint) {
-		table.ID()
+		key(table, "id")
 		table.BigInteger("team_id").Nullable()
 		table.String("name")
 		table.String("guard_name")
 		table.Timestamps()
+		table.Primary("id")
 	}))
 	check(t, schema.Create(ctx, "role_has_permissions", func(table *schema.Blueprint) {
-		table.BigInteger("permission_id")
-		table.BigInteger("role_id")
+		key(table, "permission_id")
+		key(table, "role_id")
 	}))
 	check(t, schema.Create(ctx, "model_has_roles", func(table *schema.Blueprint) {
-		table.BigInteger("role_id")
+		key(table, "role_id")
 		table.BigInteger("team_id").Nullable()
 		table.String("model_type")
 		table.BigInteger("model_id")
 	}))
 	check(t, schema.Create(ctx, "model_has_permissions", func(table *schema.Blueprint) {
-		table.BigInteger("permission_id")
+		key(table, "permission_id")
 		table.BigInteger("team_id").Nullable()
 		table.String("model_type")
 		table.BigInteger("model_id")
 	}))
-
-	return client
 }
 
 const stamp = "2024-01-01 00:00:00"
@@ -447,6 +455,260 @@ func TestEveryConflictStopsTheRunBeforeItWrites(t *testing.T) {
 			for _, table := range pbacTableNames {
 				client.AssertDatabaseCount(table, counts[table])
 			}
+		})
+	}
+}
+
+// ignoringCase makes the PBAC roles compare their names without case, as the
+// default collations of MySQL and MariaDB do.
+func ignoringCase() laraveltest.Option {
+	return laraveltest.OptionFunc(func(_ testing.TB, options *laravel.Options) {
+		options.Migrations = append(options.Migrations, db.Migration{
+			Name: "9999_01_01_000000_compare_role_names_without_case",
+			Run: func(ctx context.Context) error {
+				return schema.Alter(ctx, "pbac_roles", func(table *schema.Blueprint) {
+					table.String("name").Collation("nocase").Change()
+				})
+			},
+		})
+	})
+}
+
+// spellings seeds roles and direct permissions whose names differ in case
+// only, each with grants of its own.
+var spellings = map[string]struct {
+	teams bool
+	seed  func(t *testing.T, ctx context.Context)
+	// want is the conflict where the PBAC roles ignore case, in lower case.
+	want string
+}{
+	"a team's own role and the global role held in the team": {
+		teams: true,
+		seed: func(t *testing.T, ctx context.Context) {
+			check(t, db.Table("roles").Insert(ctx, db.Values{"id": 9, "team_id": 7, "name": "Support", "guard_name": "web"}))
+			check(t, db.Table("role_has_permissions").Insert(ctx, db.Values{"permission_id": 1, "role_id": 9}))
+		},
+		want: "conflicting roles: support (team 7)",
+	},
+	"two roles of one team": {
+		teams: true,
+		seed: func(t *testing.T, ctx context.Context) {
+			check(t, db.Table("roles").Insert(ctx, db.Values{"id": 9, "team_id": 7, "name": "Editor", "guard_name": "web"}))
+			check(t, db.Table("role_has_permissions").Insert(ctx, db.Values{"permission_id": 3, "role_id": 9}))
+		},
+		want: "conflicting roles: editor",
+	},
+	"the roles for the direct permissions of two models": {
+		seed: func(t *testing.T, ctx context.Context) {
+			check(t, db.Table("model_has_permissions").Insert(ctx,
+				db.Values{"permission_id": 1, "model_type": "user", "model_id": "ab"},
+				db.Values{"permission_id": 3, "model_type": "user", "model_id": "AB"},
+			))
+		},
+		want: "conflicting roles: user:ab",
+	},
+	"a source role and the role for a model's direct permissions": {
+		seed: func(t *testing.T, ctx context.Context) {
+			check(t, db.Table("roles").Insert(ctx, db.Values{"id": 9, "name": "USER:12", "guard_name": "web"}))
+			check(t, db.Table("role_has_permissions").Insert(ctx, db.Values{"permission_id": 1, "role_id": 9}))
+		},
+		want: "conflicting roles: user:12",
+	},
+}
+
+func spellingOptions(teams bool) pbac.SpatieOptions {
+	return options(func(o *pbac.SpatieOptions) {
+		o.Commit, o.CollapseDirectPermissions = true, true
+		if teams {
+			withTeams(o)
+		}
+	})
+}
+
+func TestNamesTheDestinationHoldsEqualAreOneRole(t *testing.T) {
+	t.Parallel()
+	for name, tc := range spellings {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			client := spatieApp(t, ignoringCase())
+			ctx := client.Context()
+			if tc.teams {
+				seedTeams(t, ctx)
+			} else {
+				seedSpatie(t, ctx)
+			}
+			tc.seed(t, ctx)
+
+			_, err := pbac.MigrateFromSpatie(ctx, spellingOptions(tc.teams))
+
+			var spatie *pbac.SpatieError
+			if !errors.As(err, &spatie) || !strings.Contains(strings.ToLower(err.Error()), tc.want) {
+				t.Fatalf("got %v, want an aborted run containing %q: one role would get the grants of both", err, tc.want)
+			}
+			for _, table := range pbacTableNames {
+				client.AssertDatabaseEmpty(table)
+			}
+		})
+	}
+}
+
+func TestNamesTheDestinationTellsApartStayApart(t *testing.T) {
+	t.Parallel()
+	for name, tc := range spellings {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := spatieApp(t).Context()
+			if tc.teams {
+				seedTeams(t, ctx)
+			} else {
+				seedSpatie(t, ctx)
+			}
+			tc.seed(t, ctx)
+			before := must(db.Table("pbac_roles").Count(ctx))
+
+			if _, err := pbac.MigrateFromSpatie(ctx, spellingOptions(tc.teams)); err != nil {
+				t.Fatalf("got %v, want both spellings imported: these PBAC roles compare names byte for byte", err)
+			}
+			names := must(db.Table("pbac_roles").Pluck[string](ctx, "name"))
+			lower := map[string]int{}
+			for _, name := range names {
+				lower[strings.ToLower(name)]++
+			}
+			if len(names) == before || !slices.ContainsFunc(names, func(name string) bool { return lower[strings.ToLower(name)] > 1 && name != strings.ToLower(name) }) {
+				t.Fatalf("got the roles %v, want both spellings", names)
+			}
+		})
+	}
+}
+
+// textKeys are the keys of a spatie installation whose roles and permissions
+// have UUIDs.
+var textKeys = map[string]string{
+	"posts.update": "0190c3e2-7b3a-7cc0-8f00-0000000000a1",
+	"posts.delete": "0190c3e2-7b3a-7cc0-8f00-0000000000a2",
+	"editor":       "0190c3e2-7b3a-7cc0-8f00-0000000000b1",
+	"support":      "0190c3e2-7b3a-7cc0-8f00-0000000000b2",
+}
+
+// seedTextKeys writes an editor role of team 7 and a global support role
+// that user 12 holds in team 7, all under UUIDs.
+func seedTextKeys(t *testing.T, ctx context.Context) {
+	t.Helper()
+	check(t, db.Table("permissions").Insert(ctx,
+		db.Values{"id": textKeys["posts.update"], "name": "posts.update", "guard_name": "web"},
+		db.Values{"id": textKeys["posts.delete"], "name": "posts.delete", "guard_name": "web"},
+	))
+	check(t, db.Table("roles").Insert(ctx,
+		db.Values{"id": textKeys["editor"], "team_id": 7, "name": "editor", "guard_name": "web"},
+		db.Values{"id": textKeys["support"], "team_id": nil, "name": "support", "guard_name": "web"},
+	))
+	check(t, db.Table("role_has_permissions").Insert(ctx,
+		db.Values{"permission_id": textKeys["posts.update"], "role_id": textKeys["editor"]},
+		db.Values{"permission_id": textKeys["posts.delete"], "role_id": textKeys["support"]},
+	))
+	check(t, db.Table("model_has_roles").Insert(ctx,
+		db.Values{"role_id": textKeys["editor"], "team_id": 7, "model_type": "user", "model_id": 10},
+		db.Values{"role_id": textKeys["support"], "team_id": nil, "model_type": "user", "model_id": 11},
+		db.Values{"role_id": textKeys["support"], "team_id": 7, "model_type": "user", "model_id": 12},
+	))
+	check(t, db.Table("model_has_permissions").Insert(ctx,
+		db.Values{"permission_id": textKeys["posts.delete"], "team_id": 7, "model_type": "user", "model_id": 13},
+	))
+}
+
+func TestRolesKeepTheirKeysWhateverTheKeyType(t *testing.T) {
+	t.Parallel()
+	client := newApp(t, withConfig(func(cfg *pbac.Config) {
+		cfg.Tables = pbacTables()
+		cfg.Keys.Primary = pbac.KeyUUID
+	}))
+	ctx := client.Context()
+	spatieTables(t, ctx, func(table *schema.Blueprint, name string) { table.UUID(name) })
+	seedTextKeys(t, ctx)
+	collapsing := options(func(o *pbac.SpatieOptions) {
+		withTeams(o)
+		o.CollapseDirectPermissions = true
+	})
+
+	result := must(pbac.MigrateFromSpatie(ctx, collapsing))
+	if want := (pbac.SpatieResult{Permissions: 2, Roles: 2, RolePermissions: 2, RoleAssignments: 3, DirectPermissions: 1, Committed: true}); result != want {
+		t.Fatalf("got %+v, want %+v", result, want)
+	}
+
+	client.AssertDatabaseHas("pbac_roles", db.Values{"id": textKeys["editor"], "name": "editor", "context_type": "team", "context_id": "7"}).
+		AssertDatabaseHas("pbac_roles", db.Values{"id": textKeys["support"], "name": "support", "context_type": nil, "context_id": nil}).
+		AssertDatabaseHas("pbac_roles", db.Values{"name": "support", "context_type": "team", "context_id": "7"}).
+		AssertDatabaseHas("pbac_roles", db.Values{"name": "user:13:team:7", "context_type": "team", "context_id": "7"}).
+		AssertDatabaseCount("pbac_roles", 4).
+		AssertDatabaseHas("pbac_model_has_roles", db.Values{"role_id": textKeys["editor"], "model_type": "user", "model_id": 10}).
+		AssertDatabaseHas("pbac_model_has_roles", db.Values{"role_id": textKeys["support"], "model_type": "user", "model_id": 11})
+
+	seven := within(t, ctx, &Team{ID: 7})
+	if !allows(t, seven, &User{ID: 10}, "posts.update") || !allows(t, ctx, &User{ID: 11}, "posts.delete") {
+		t.Fatal("the grants and assignments followed the roles")
+	}
+	if !allows(t, seven, &User{ID: 12}, "posts.delete") || allows(t, ctx, &User{ID: 12}, "posts.delete") {
+		t.Fatal("a global role held in team 7 counts in team 7 only")
+	}
+	if !allows(t, seven, &User{ID: 13}, "posts.delete") {
+		t.Fatal("the direct permission survives as a role of team 7")
+	}
+
+	// A second run finds every role under the key it kept.
+	must(pbac.MigrateFromSpatie(ctx, collapsing))
+	client.AssertDatabaseCount("pbac_roles", 4).AssertDatabaseCount("pbac_model_has_roles", 4)
+}
+
+func TestKeysThePBACRolesCannotHoldStopARunWithTeams(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		keys   pbac.KeyType
+		source func(table *schema.Blueprint, name string)
+		seed   func(t *testing.T, ctx context.Context)
+		want   string
+	}{
+		"integer keys for UUID keys": {
+			keys:   pbac.KeyUUID,
+			source: func(table *schema.Blueprint, name string) { table.BigInteger(name) },
+			seed:   seedTeams,
+			want:   "the key 3 of the source role [editor] is not a UUID",
+		},
+		"UUID keys for integer keys": {
+			keys:   pbac.KeyID,
+			source: func(table *schema.Blueprint, name string) { table.UUID(name) },
+			seed:   seedTextKeys,
+			want:   "the key " + textKeys["editor"] + " of the source role [editor] is not an integer",
+		},
+		"UUID keys for ULID keys": {
+			keys:   pbac.KeyULID,
+			source: func(table *schema.Blueprint, name string) { table.UUID(name) },
+			seed:   seedTextKeys,
+			want:   "the key " + textKeys["editor"] + " of the source role [editor] is not a ULID",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			client := newApp(t, withConfig(func(cfg *pbac.Config) {
+				cfg.Tables = pbacTables()
+				cfg.Keys.Primary = tc.keys
+			}))
+			ctx := client.Context()
+			spatieTables(t, ctx, tc.source)
+			tc.seed(t, ctx)
+
+			_, err := pbac.MigrateFromSpatie(ctx, options(withTeams))
+
+			var spatie *pbac.SpatieError
+			if !errors.As(err, &spatie) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v, want an aborted run containing %q", err, tc.want)
+			}
+			for _, table := range pbacTableNames {
+				client.AssertDatabaseEmpty(table)
+			}
+
+			// Without teams no role keeps its key, so every key type imports.
+			must(pbac.MigrateFromSpatie(ctx, options(func(o *pbac.SpatieOptions) { o.Commit, o.TeamColumn = true, "" })))
+			client.AssertDatabaseHas("pbac_roles", db.Values{"name": "editor", "context_type": nil})
 		})
 	}
 }
