@@ -18,9 +18,13 @@ network of its own and removes them when it ends.
 For each engine — SQLite, PostgreSQL, MySQL and MariaDB — and each scenario it
 prepares two databases, migrates one with this module and the other with
 laravel-pbac, and dumps both with the same code (`schema-parity dump`): every
-column with its type, nullability, default and collation, every index, foreign
-key and check, and the roles as they are stored. The two dumps have to be
-identical.
+column with its type, nullability, default and collation, every index with its
+columns and their collations, every foreign key and check, and the roles as
+they are stored. The two dumps have to be identical.
+
+On SQLite the collation of a column is the one a comparison with it uses, read
+by comparing, since SQLite doesn't list it. `go test ./...` in this directory
+shows that a table or an index with another collation dumps differently.
 
 | Scenario                     | Starts from                                             | Keys |
 | :--------------------------- | :------------------------------------------------------ | :--- |

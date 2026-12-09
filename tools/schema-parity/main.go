@@ -219,16 +219,32 @@ var (
 // conditions of partial indexes from the stored statements, without their
 // quotes and spacing, which differ with what wrote them.
 func sqliteTable(ctx context.Context, table string) ([]string, error) {
-	lines, err := sorted(ctx,
-		`SELECT 'column ' || name || ' ' || lower(type) || ' notnull=' || "notnull" || ' default=' || COALESCE(dflt_value, 'NULL') ||
-			' pk=' || pk || ' hidden=' || hidden FROM pragma_table_xinfo(?) ORDER BY cid`,
-		[]string{
-			`SELECT 'foreign key (' || "from" || ') -> ' || "table" || '(' || "to" || ') on delete ' || on_delete || ' on update ' || on_update
-			FROM pragma_foreign_key_list(?)`,
-		}, table)
+	type column struct {
+		Name string `db:"name"`
+		Line string `db:"line"`
+	}
+	columns, err := db.Select[column](ctx,
+		`SELECT name, 'column ' || name || ' ' || lower(type) || ' notnull=' || "notnull" || ' default=' || COALESCE(dflt_value, 'NULL') ||
+			' pk=' || pk || ' hidden=' || hidden AS line FROM pragma_table_xinfo(?) ORDER BY cid`, table)
 	if err != nil {
 		return nil, err
 	}
+	var lines []string
+	for _, c := range columns {
+		collation, err := sqliteCollation(ctx, table, c.Name)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, c.Line+" collation="+collation)
+	}
+	keys, err := query(ctx,
+		`SELECT 'foreign key (' || "from" || ') -> ' || "table" || '(' || "to" || ') on delete ' || on_delete || ' on update ' || on_update
+		FROM pragma_foreign_key_list(?)`, table)
+	if err != nil {
+		return nil, err
+	}
+	slices.Sort(keys)
+	lines = append(lines, keys...)
 
 	type index struct {
 		Name    string  `db:"name"`
@@ -238,7 +254,8 @@ func sqliteTable(ctx context.Context, table string) ([]string, error) {
 		SQL     *string `db:"sql"`
 	}
 	indexes, err := db.Select[index](ctx, `SELECT l.name, l."unique", l.origin,
-			(SELECT group_concat(name) FROM (SELECT name FROM pragma_index_info(l.name) ORDER BY seqno)) AS columns,
+			(SELECT group_concat(COALESCE(name, '(expression)') || ' collation=' || lower(coll))
+				FROM (SELECT name, coll FROM pragma_index_xinfo(l.name) WHERE key = 1 ORDER BY seqno)) AS columns,
 			(SELECT sql FROM sqlite_master WHERE type = 'index' AND name = l.name) AS sql
 		FROM pragma_index_list(?) l ORDER BY l.name`, table)
 	if err != nil {
@@ -280,6 +297,31 @@ func sqliteTable(ctx context.Context, table string) ([]string, error) {
 	slices.Sort(found)
 
 	return append(lines, found...), nil
+}
+
+// sqliteCollation names the collation a column compares text with: binary,
+// nocase or rtrim. No pragma says it, so two comparisons under the column's
+// own rules tell them apart: a compound query compares a column by the
+// collation its first part gives it, also when that part returns no row.
+func sqliteCollation(ctx context.Context, table, column string) (string, error) {
+	quote := db.From(ctx).Dialect().Quote
+	same := func(a, b string) (bool, error) {
+		equal, err := db.SelectOne[int](ctx, fmt.Sprintf(
+			`SELECT x.c = y.c FROM (SELECT %s AS c FROM %s WHERE 0 UNION ALL SELECT ?) x, (SELECT ? AS c) y`,
+			quote(column), quote(table),
+		), a, b)
+
+		return equal == 1, err
+	}
+
+	if ignoresCase, err := same("a", "A"); err != nil || ignoresCase {
+		return "nocase", err
+	}
+	if ignoresSpaces, err := same("a", "a "); err != nil || ignoresSpaces {
+		return "rtrim", err
+	}
+
+	return "binary", nil
 }
 
 func plain(sql string) string {
