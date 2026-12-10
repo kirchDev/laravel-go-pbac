@@ -264,12 +264,12 @@ func TestAnInvalidDeclaredContextFailsTheCheck(t *testing.T) {
 		"a key that isn't there": pbac.Target{Type: "project", Key: pbac.IntKey(1)}.Within(&Tenant{Name: "a"}),
 	} {
 		decision, err := pbac.Inspect(ctx, user, "projects.view", target)
-		var invalid *pbac.InvalidContextError
-		if decision != nil || !errors.As(err, &invalid) {
-			t.Errorf("%s: got %v and %v, want no decision and an invalid-context error", name, decision, err)
+		if err != nil || decision == nil || decision.Reason() != pbac.ReasonPolicyDenied {
+			t.Errorf("%s: got %v and %v, want a policy denial", name, decision, err)
+			continue
 		}
-		if allowed, err := pbac.Allows(ctx, user, "projects.view", target); allowed || err == nil {
-			t.Errorf("%s: got %v and %v, want the check to fail closed", name, allowed, err)
+		if trace := decision.Trace().All(); len(trace) != 1 || trace[0].Step != "policy_load_failed" {
+			t.Errorf("%s: got trace %v, want the record's context load failure", name, trace)
 		}
 	}
 }

@@ -12,6 +12,8 @@ const (
 	ReasonRolePermissionAllowed    = "pbac.role_permission_allowed"
 	ReasonNoMatchingRolePermission = "pbac.no_matching_role_permission"
 	ReasonPermissionNotFound       = "pbac.permission_not_found"
+	ReasonPolicyAllowed            = "pbac.policy_allowed"
+	ReasonPolicyDenied             = "pbac.policy_denied"
 )
 
 // Decision is the outcome of a PBAC check, with the reason and the steps that

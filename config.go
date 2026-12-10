@@ -25,10 +25,13 @@ type Config struct {
 	// reads.
 	migrations.Schema
 
+	// Policies registers application access policies by their stored names.
+	Policies map[string]AccessPolicy
+
 	// ManageExistingPermissionsOnly leaves an ability that no permission row
-	// names undecided, for the application's own policy to decide, rather
-	// than denying it. PBAC_MANAGE_EXISTING_PERMISSIONS_ONLY sets it, and it
-	// is on unless set.
+	// names undecided unless an access policy denies it. The application's
+	// own rule can decide an undecided ability. PBAC_MANAGE_EXISTING_PERMISSIONS_ONLY
+	// sets it, and it is on unless set.
 	ManageExistingPermissionsOnly bool
 	// FallbackToPolicies lets [AbilityOr] run the application's own rule for
 	// an ability PBAC leaves undecided. Turned off, such an ability is denied

@@ -66,6 +66,29 @@ func (e *PermissionNotFoundError) Error() string {
 // StatusCode is 404.
 func (*PermissionNotFoundError) StatusCode() int { return http.StatusNotFound }
 
+// InvalidPolicyEntryError reports invalid settings or an invalid ID for an
+// access policy entry.
+type InvalidPolicyEntryError struct {
+	Reason string
+}
+
+func (e *InvalidPolicyEntryError) Error() string { return e.Reason }
+
+// StatusCode is 422.
+func (*InvalidPolicyEntryError) StatusCode() int { return http.StatusUnprocessableEntity }
+
+// PolicyEntryNotFoundError reports that no access policy entry has the ID.
+type PolicyEntryNotFoundError struct {
+	ID Key
+}
+
+func (e *PolicyEntryNotFoundError) Error() string {
+	return fmt.Sprintf("Unknown policy entry [%s].", e.ID)
+}
+
+// StatusCode is 404.
+func (*PolicyEntryNotFoundError) StatusCode() int { return http.StatusNotFound }
+
 // InvalidScopeError is a console command whose flags don't name exactly one
 // place.
 type InvalidScopeError struct {
