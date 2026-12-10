@@ -11,6 +11,7 @@ package pbac
 
 import (
 	"context"
+	"maps"
 
 	laravel "go.laravel.com"
 
@@ -41,6 +42,7 @@ func (p *PBAC) Register(app *laravel.Registrar) error {
 	if err := cfg.validate(); err != nil {
 		return err
 	}
+	cfg.Conditions = maps.Clone(cfg.Conditions)
 	p.config = cfg
 
 	app.Services(p)
@@ -61,7 +63,10 @@ func From(ctx context.Context) *PBAC {
 
 // Config returns the settings the package runs with.
 func (p *PBAC) Config() Config {
-	return p.config
+	cfg := p.config
+	cfg.Conditions = maps.Clone(cfg.Conditions)
+
+	return cfg
 }
 
 // Schema returns the table names, column names and key types the migrations

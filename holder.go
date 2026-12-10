@@ -90,8 +90,9 @@ func Roles[T any](ctx context.Context, m *T) ([]Role, error) {
 	return From(ctx).roleList(ctx, actorOf(m))
 }
 
-// PermissionNames returns sorted, distinct names of untargeted permissions
-// from m's global roles and its direct and inherited roles of active contexts.
+// PermissionNames returns sorted, distinct names granted unconditionally for
+// every model by m's global roles and its direct and inherited roles of active
+// contexts.
 func PermissionNames[T any](ctx context.Context, m *T) ([]string, error) {
 	return From(ctx).untargetedPermissionNames(ctx, actorOf(m))
 }

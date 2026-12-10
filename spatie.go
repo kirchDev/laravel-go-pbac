@@ -685,17 +685,18 @@ func (r *spatieRun) sourceGrants(ctx context.Context) (map[string][]Key, error) 
 }
 
 // matchesGrants reports whether the PBAC role grants exactly the source
-// permissions, each for every model. With allowNew the role may lack some of
-// them, which the run then adds.
+// permissions as unconditional grants for every model. With allowNew the role
+// may lack some of them, which the run then adds.
 func (r *spatieRun) matchesGrants(ctx context.Context, role any, permissions []Key, allowNew bool) (bool, error) {
 	cfg := r.pbac.config
 	type grant struct {
-		Permission Key  `db:"permission"`
-		TargetType *raw `db:"target_type"`
-		Target     *raw `db:"target"`
+		Permission Key     `db:"permission"`
+		TargetType *raw    `db:"target_type"`
+		Target     *raw    `db:"target"`
+		Condition  *string `db:"condition"`
 	}
 	grants, err := db.Table(cfg.Tables.RoleHasPermissions).
-		Select(cfg.Columns.PermissionPivotKey+" as permission", "target_type", cfg.Columns.TargetMorphKey+" as target").
+		Select(cfg.Columns.PermissionPivotKey+" as permission", "target_type", cfg.Columns.TargetMorphKey+" as target", "condition").
 		WhereEq(cfg.Columns.RolePivotKey, role).
 		Get[grant](ctx)
 	if err != nil {
@@ -720,7 +721,7 @@ func (r *spatieRun) matchesGrants(ctx context.Context, role any, permissions []K
 
 	actual := make([]string, len(grants))
 	for i, g := range grants {
-		if g.TargetType != nil && g.TargetType.value != nil || g.Target != nil && g.Target.value != nil {
+		if g.Condition != nil || g.TargetType != nil && g.TargetType.value != nil || g.Target != nil && g.Target.value != nil {
 			return false, nil
 		}
 		actual[i] = g.Permission.String()
@@ -1111,14 +1112,7 @@ func (r *spatieRun) migrateRolePermissions(ctx context.Context) (int, error) {
 }
 
 func (r *spatieRun) importGrant(ctx context.Context, role, permission any) error {
-	columns := r.pbac.config.Columns
-
-	return r.upsert(ctx, r.pbac.config.Tables.RoleHasPermissions, db.Values{
-		columns.RolePivotKey:       role,
-		columns.PermissionPivotKey: permission,
-		"target_type":              nil,
-		columns.TargetMorphKey:     nil,
-	}, nil, false)
+	return r.pbac.ensureGrant(ctx, role, permission, nil, nil)
 }
 
 func (r *spatieRun) importAssignment(ctx context.Context, role any, link spatieLink) error {

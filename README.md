@@ -21,7 +21,7 @@ inTeam, err := pbac.WithContexts(ctx, &team)
 pbac.Allows(inTeam, &user, "members.invite") // ✅ true, nil
 ```
 
-That's it. Authorization inside a team, a project or a tenant in one call, answered from a per-request cache, with a trace of why.
+That's it. Authorization inside a team, a project or a tenant in one call, with per-request caching and a decision trace.
 
 ## 📦 Installation
 
@@ -66,12 +66,14 @@ pbac.Inspect(ctx, &user, "posts.update")                      // ✅ *Decision w
 
 A grant can also target a single model: `role.GivePermissionTo(ctx, "posts.delete", pbac.TargetOf(&post))`.
 
+Register a named `pbac.Condition` in `pbac.Config.Conditions` at startup, then grant it with `role.GivePermissionToWhen(ctx, "posts.update", "owns-post")`. Check with `pbac.TargetOf(&post)` so the callback receives the original record. Revoke a grant before changing its condition. `pbac.PermissionNames` lists only abilities granted unconditionally for every model.
+
 ## ✨ Features
 
 - **🎭 Roles & permissions** — grants for every model or for one target model, integer / UUID / ULID keys.
 - **🏢 Contexts** — a role is global or belongs to one team, project, tenant or other model. The active ones are carried by the `context.Context`, so they end with it and never leak into another request.
 - **🚪 Policy integration** — `pbac.Ability` and `pbac.AbilityOr` return an `auth.Ability`, ready for your `policies` package.
-- **⚡ Per-request cache** — repeated checks of direct roles reuse decisions within a request or job. Writes through the package clear the cache.
+- **⚡ Per-request cache** — repeated checks can reuse decisions within a request or job. Writes through the package clear the cache.
 - **🔍 Decision trace** — the steps behind every decision, redacted in production; optional structured logging through `log/slog`.
 - **🧰 Configurable schema** — table names, column names and key types, read when the migrations run.
 - **🔁 Shared database with laravel-pbac** — same tables, same migration names: a PHP and a Go application can authorize against one database.
@@ -205,7 +207,7 @@ An allowed decision names the granting role, its context and the morph type and 
 
 ## ⚡ The per-request cache
 
-Each request, job and command gets its own cache for decisions and permission lookups — nothing to install. Every write through the package — roles, permissions, grants, assignments — forgets it. A write that bypasses the package calls `pbac.ForgetCached(ctx)`. When an inherited assignment matches a check, PBAC checks the holder on each call so deletion and restoration take effect within the same request. Inside a database transaction nothing is remembered and nothing is answered from memory, so a check never outlives a rollback.
+Each request, job and command gets its own cache for decisions and permission lookups — nothing to install. Every write through the package — roles, permissions, grants, assignments — forgets it. A write that bypasses the package calls `pbac.ForgetCached(ctx)`. Checks with a conditional candidate evaluate it afresh, and checks that depend on inheritance verify the holder on each call. Inside a database transaction nothing is remembered and nothing is answered from memory, so a check never outlives a rollback.
 
 ## 🔁 Sharing a database with laravel-pbac
 
@@ -215,7 +217,7 @@ The migrations carry the same names, tables, columns and indexes as [laravel-pba
 
 The package's errors carry an HTTP status (`StatusCode()`): a role or permission that isn't found answers **404**; a role change without exactly one place (`*PlaceRequiredError`) and a context that can't be used (`*InvalidContextError`) answer **500** — those are bugs in the calling code. Map either differently in your application's `Errors`.
 
-`Register` checks the table and column names, key types and logging settings when the application starts, so a setting the migrations or queries couldn't use stops the deploy instead of failing the first request.
+`Register` checks the table and column names, key types, condition registry and logging settings when the application starts, so an unusable setting stops the deploy before the first request.
 
 ## 🧹 Cascade behaviour on delete
 

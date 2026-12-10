@@ -25,6 +25,9 @@ type Config struct {
 	// reads.
 	migrations.Schema
 
+	// Conditions registers the callbacks that named role grants can use.
+	Conditions map[string]Condition
+
 	// ManageExistingPermissionsOnly leaves an ability that no permission row
 	// names undecided, for the application's own policy to decide, rather
 	// than denying it. PBAC_MANAGE_EXISTING_PERMISSIONS_ONLY sets it, and it
@@ -106,6 +109,12 @@ func configFromEnv(env *config.Env) Config {
 // validate rejects settings the migrations or the queries can't use, so a
 // bad one stops the deploy instead of failing the first request.
 func (cfg *Config) validate() error {
+	for name, condition := range cfg.Conditions {
+		if name == "" || condition == nil {
+			return &ConfigError{Setting: "Conditions", Reason: fmt.Sprintf("condition %q needs a non-empty name and a callback", name)}
+		}
+	}
+
 	for _, identifier := range cfg.identifiers() {
 		if !validIdentifier(identifier.value) {
 			return &ConfigError{
