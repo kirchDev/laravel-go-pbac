@@ -64,8 +64,8 @@ func TestADecisionCarriesItsReasonAndTrace(t *testing.T) {
 	if !allowed.Allowed() || allowed.Denied() || allowed.Reason() != pbac.ReasonRolePermissionAllowed || allowed.Err() != nil {
 		t.Fatalf("got %+v, want an allowed decision", allowed)
 	}
-	if got, want := allowed.Trace().Formatted(), "role_permission_grant(role_id=1, role=editor, context_type=, context_id=) → role_permission_query(allowed=true, targeted=false) → role_permission_allowed"; got != want {
-		t.Fatalf("got trace %q, want %q", got, want)
+	if got := allowed.Trace().Formatted(); got != unredacted {
+		t.Fatalf("got trace %q, want %q", got, unredacted)
 	}
 
 	denied := must(pbac.Inspect(ctx, user, "posts.delete", pbac.TargetOf(&Post{ID: 3})))

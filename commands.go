@@ -16,6 +16,7 @@ type roleCommand struct {
 	contextType string
 	contextID   string
 	morph       string
+	onlyFor     *string
 }
 
 func (c *roleCommand) Flags(flags *flag.FlagSet) {
@@ -23,6 +24,11 @@ func (c *roleCommand) Flags(flags *flag.FlagSet) {
 	flags.StringVar(&c.contextType, "context-type", "", "Morph `type` of the context the role belongs to")
 	flags.StringVar(&c.contextID, "context-id", "", "`key` of the context the role belongs to")
 	flags.StringVar(&c.morph, "type", "", "Morph `type` of the model that holds the role (defaults to PBAC_DEFAULT_MORPH)")
+	flags.Func("only-for-role", "Limit inheritance to members with this `role` of the holder", func(name string) error {
+		c.onlyFor = &name
+
+		return nil
+	})
 }
 
 func (*roleCommand) Arguments() []laravel.Argument {
@@ -59,7 +65,7 @@ func (c *revokeRole) Run(ctx context.Context, out *console.Console) error {
 func (c *roleCommand) change(
 	ctx context.Context,
 	out *console.Console,
-	apply func(p *PBAC, ctx context.Context, place Place, actor Target, keys []Key) error,
+	apply func(p *PBAC, ctx context.Context, place Place, actor Target, keys []assignmentKey) error,
 ) error {
 	cfg := c.pbac.config
 	identifier, name := out.Args[0], out.Args[1]
@@ -75,7 +81,11 @@ func (c *roleCommand) change(
 	}
 	actor := Target{Type: morph, Key: parseKey(identifier, cfg.Keys.ModelMorph)}
 
-	if err := changeRoles(ctx, &place, actor, []RoleRef{Named(name)}, apply); err != nil {
+	role := Named(name)
+	if c.onlyFor != nil {
+		role = OnlyForRole(role, Named(*c.onlyFor))
+	}
+	if err := changeRoles(ctx, &place, actor, []RoleRef{role}, apply); err != nil {
 		return err
 	}
 

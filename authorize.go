@@ -124,14 +124,14 @@ func (p *PBAC) inspect(ctx context.Context, actor Target, ability string, target
 		return decision, nil
 	}
 
-	decision, err := p.decide(ctx, actor, ability, target, contexts)
+	decision, inherited, err := p.decide(ctx, actor, ability, target, contexts)
 	if err != nil {
 		return nil, err
 	}
 	if decision != nil {
 		decision.trace.redacted = redacted
 	}
-	if remember {
+	if remember && !inherited {
 		s.rememberDecision(key, decision)
 	}
 	s.remember(decision)
@@ -164,25 +164,25 @@ func countingContexts(ctx context.Context, target *Target) ([]Target, error) {
 	return counting, nil
 }
 
-func (p *PBAC) decide(ctx context.Context, actor Target, ability string, target *Target, contexts []Target) (*Decision, error) {
+func (p *PBAC) decide(ctx context.Context, actor Target, ability string, target *Target, contexts []Target) (*Decision, bool, error) {
 	var trace Trace
 
 	permission, err := p.findPermission(ctx, ability)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if permission == nil {
 		trace.add("permission_not_managed", Field{"ability", ability})
 		if p.config.ManageExistingPermissionsOnly {
-			return nil, nil
+			return nil, false, nil
 		}
 
-		return &Decision{reason: ReasonPermissionNotFound, trace: trace}, nil
+		return &Decision{reason: ReasonPermissionNotFound, trace: trace}, false, nil
 	}
 
-	role, err := p.grantingRole(ctx, actor, permission.ID, target, contexts)
+	role, inherited, err := p.grantingRole(ctx, actor, permission.ID, target, contexts)
 	if err != nil {
-		return nil, err
+		return nil, inherited, err
 	}
 	if role != nil {
 		// The context says where the access came from; both fields are empty
@@ -192,6 +192,8 @@ func (p *PBAC) decide(ctx context.Context, actor Target, ability string, target 
 			Field{"role", role.Name},
 			Field{"context_type", role.ContextType},
 			Field{"context_id", role.ContextID},
+			Field{"holder_type", role.HolderType},
+			Field{"holder_id", role.HolderKey.String()},
 		)
 	}
 	trace.add("role_permission_query", Field{"allowed", role != nil}, Field{"targeted", target != nil})
@@ -199,11 +201,11 @@ func (p *PBAC) decide(ctx context.Context, actor Target, ability string, target 
 	if role != nil {
 		trace.add("role_permission_allowed")
 
-		return &Decision{allowed: true, reason: ReasonRolePermissionAllowed, trace: trace}, nil
+		return &Decision{allowed: true, reason: ReasonRolePermissionAllowed, trace: trace}, inherited, nil
 	}
 	trace.add("no_matching_role_permission")
 
-	return &Decision{reason: ReasonNoMatchingRolePermission, trace: trace}, nil
+	return &Decision{reason: ReasonNoMatchingRolePermission, trace: trace}, inherited, nil
 }
 
 // cacheKey is everything a decision depends on. The active contexts are part

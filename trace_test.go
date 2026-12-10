@@ -24,7 +24,7 @@ func allowedDecision(t *testing.T, ctx context.Context) *pbac.Decision {
 	return must(pbac.Inspect(ctx, user, "posts.update"))
 }
 
-const unredacted = "role_permission_grant(role_id=1, role=editor, context_type=, context_id=) → role_permission_query(allowed=true, targeted=false) → role_permission_allowed"
+const unredacted = "role_permission_grant(role_id=1, role=editor, context_type=, context_id=, holder_type=user, holder_id=1) → role_permission_query(allowed=true, targeted=false) → role_permission_allowed"
 
 func TestTracesAreRedactedInProduction(t *testing.T) {
 	t.Parallel()
@@ -42,7 +42,7 @@ func TestTracesAreRedactedInProduction(t *testing.T) {
 			t.Fatalf("got %v, want no context", entry)
 		}
 	}
-	if all := trace.All(); len(all[0].Context) != 4 || len(all[1].Context) != 2 {
+	if all := trace.All(); len(all[0].Context) != 6 || len(all[1].Context) != 2 {
 		t.Fatalf("All keeps the context, got %v", all)
 	}
 	want := []pbac.TraceEntry{{Step: "role_permission_grant"}, {Step: "role_permission_query"}, {Step: "role_permission_allowed"}}

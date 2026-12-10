@@ -229,6 +229,18 @@ func RoleKey(key any) RoleRef { return roleKey{key: mustKey(key)} }
 
 func (r roleKey) roleRef() (string, Key) { return "", r.key }
 
+type restrictedRole struct {
+	RoleRef
+	limit RoleRef
+}
+
+// OnlyForRole limits inheritance of role to members who hold limit in the
+// holder's own context. Pass it to AssignRole, RemoveRole or SyncRoles and
+// their In variants. The holder itself can still use the assigned role.
+func OnlyForRole(role, limit RoleRef) RoleRef {
+	return restrictedRole{RoleRef: role, limit: limit}
+}
+
 // resolve returns the role ref names in place. A [Role] and a [RoleKey] are
 // read again by their key, so a role of another place, or one that is gone,
 // is not found.
