@@ -157,11 +157,16 @@ func changeRoles(
 // lock table takes a row lock on every database, whether the row is new or
 // not.
 func (p *PBAC) lockHolder(ctx context.Context, actor Target) error {
-	sum := sha256.Sum256([]byte(actor.Type + "\x00" + actor.Key.String()))
 	_, err := db.Table(p.config.Tables.AssignmentLocks).Upsert(ctx,
-		[]db.Values{{"holder": hex.EncodeToString(sum[:])}}, []string{"holder"}, []string{"holder"})
+		[]db.Values{{"holder": holderLockKey(actor)}}, []string{"holder"}, []string{"holder"})
 
 	return err
+}
+
+func holderLockKey(actor Target) string {
+	sum := sha256.Sum256([]byte(actor.Type + "\x00" + actor.Key.String()))
+
+	return hex.EncodeToString(sum[:])
 }
 
 const assignmentLimit = "only_for_role_id"
