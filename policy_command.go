@@ -77,7 +77,7 @@ func (c *policyCommand) Run(ctx context.Context, out *console.Console) error {
 }
 
 func (c *policyCommand) list(ctx context.Context, out *console.Console) error {
-	entries, err := db.Table(c.pbac.config.Tables.Policies).On(db.Writer(ctx)).OrderBy("id").Get[policyRow](ctx)
+	entries, err := db.Table(c.pbac.config.Tables.Policies).OrderBy("id").Get[policyRow](db.Writer(ctx))
 	if err != nil {
 		return err
 	}

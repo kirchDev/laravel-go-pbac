@@ -46,42 +46,44 @@ func Allows[A any](ctx context.Context, actor *A, ability string, target ...Targ
 
 // Ability returns an auth.Ability that PBAC decides, for a policy to return:
 //
-//	func PublishPost(ctx context.Context, post *models.Post) auth.Ability[models.User] {
-//		return pbac.Ability[models.User](ctx, "posts.publish", pbac.TargetOf(post))
+//	func PublishPost(post *models.Post) auth.Ability[models.User] {
+//		return pbac.Ability[models.User]("posts.publish", pbac.TargetOf(post))
 //	}
 //
+// PBAC uses the context passed when the returned ability is called.
 // A denial carries the reason code as its message. An ability PBAC doesn't
 // manage is denied with pbac.permission_not_found; [AbilityOr] lets a rule of
 // the application's own decide it instead.
-func Ability[U any](ctx context.Context, ability string, target ...Target) auth.Ability[U] {
-	return AbilityOr[U](ctx, ability, nil, target...)
+func Ability[U any](ability string, target ...Target) auth.Ability[U] {
+	return AbilityOr[U](ability, nil, target...)
 }
 
 // AbilityOr returns an auth.Ability that PBAC decides when it manages
 // ability, and fallback decides otherwise:
 //
-//	func UpdatePost(ctx context.Context, post *models.Post) auth.Ability[models.User] {
-//		return pbac.AbilityOr(ctx, "posts.update", func(user *models.User) error {
+//	func UpdatePost(post *models.Post) auth.Ability[models.User] {
+//		return pbac.AbilityOr("posts.update", func(_ context.Context, user *models.User) error {
 //			return auth.Allow(user.ID == post.UserID)
 //		}, pbac.TargetOf(post))
 //	}
 //
+// PBAC and the fallback use the context passed to the returned ability.
 // Access policy denials apply even to an ability with no matching permission.
 // With [Config.FallbackToPolicies] off or a nil fallback, an ability PBAC
 // leaves undecided is denied with pbac.permission_not_found.
-func AbilityOr[U any](ctx context.Context, ability string, fallback auth.Ability[U], target ...Target) auth.Ability[U] {
-	return auth.Ability[U](GuestAbilityOr(ctx, ability, auth.GuestAbility[U](fallback), target...))
+func AbilityOr[U any](ability string, fallback auth.Ability[U], target ...Target) auth.Ability[U] {
+	return auth.Ability[U](GuestAbilityOr(ability, auth.GuestAbility[U](fallback), target...))
 }
 
 // GuestAbility is [Ability] for a check that also runs for guests.
-func GuestAbility[U any](ctx context.Context, ability string, target ...Target) auth.GuestAbility[U] {
-	return GuestAbilityOr[U](ctx, ability, nil, target...)
+func GuestAbility[U any](ability string, target ...Target) auth.GuestAbility[U] {
+	return GuestAbilityOr[U](ability, nil, target...)
 }
 
 // GuestAbilityOr is [AbilityOr] for a check that also runs for guests.
 // The fallback receives a nil actor when the guest's ability is undecided.
-func GuestAbilityOr[U any](ctx context.Context, ability string, fallback auth.GuestAbility[U], target ...Target) auth.GuestAbility[U] {
-	return func(user *U) error {
+func GuestAbilityOr[U any](ability string, fallback auth.GuestAbility[U], target ...Target) auth.GuestAbility[U] {
+	return func(ctx context.Context, user *U) error {
 		decision, err := Inspect(ctx, user, ability, target...)
 		if err != nil {
 			return err
@@ -90,7 +92,7 @@ func GuestAbilityOr[U any](ctx context.Context, ability string, fallback auth.Gu
 			return decision.Err()
 		}
 		if fallback != nil && From(ctx).config.FallbackToPolicies {
-			return fallback(user)
+			return fallback(ctx, user)
 		}
 
 		return auth.Deny(ReasonPermissionNotFound)

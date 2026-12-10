@@ -98,12 +98,12 @@ func (p *PBAC) loadEnabledPolicies(ctx context.Context) ([]enabledPolicy, error)
 	}
 
 	s := p.config.Schema
-	rows, err := db.Table(s.Tables.Policies+" as p").On(db.Writer(ctx)).
+	rows, err := db.Table(s.Tables.Policies+" as p").
 		LeftJoin(s.Tables.PolicyHasPermissions+" as link", "link."+s.PolicyPivotKey(), "=", "p.id").
 		WhereEq("p.enabled", true).OrderBy("p.id").
 		Select("p.id", "p.name", "p.applies_to", "p.all_permissions", "p.context_type", "p.context_id",
 			"link."+s.Columns.PermissionPivotKey+" as permission_key").
-		Get[row](ctx)
+		Get[row](db.Writer(ctx))
 	if err != nil {
 		return nil, err
 	}

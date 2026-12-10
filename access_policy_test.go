@@ -116,20 +116,20 @@ func TestGuestAbilityUsesTheOriginalRecordAndReevaluatesThePolicy(t *testing.T) 
 	pbac.ForgetCached(ctx)
 
 	in := within(t, ctx, team)
-	guestAbility := pbac.GuestAbility[User](in, "posts.view", pbac.TargetOf(post))
-	if err := auth.AuthorizeFor(nil, guestAbility); err != nil {
+	guestAbility := pbac.GuestAbility[User]("posts.view", pbac.TargetOf(post))
+	if err := auth.AuthorizeFor(in, nil, guestAbility); err != nil {
 		t.Fatalf("the policy should allow the guest: %v", err)
 	}
-	if err := auth.AuthorizeFor(nil, pbac.Ability[User](in, "posts.view", pbac.TargetOf(post))); err == nil {
+	if err := auth.AuthorizeFor(in, nil, pbac.Ability[User]("posts.view", pbac.TargetOf(post))); err == nil {
 		t.Fatal("the regular Laravel ability should deny the guest")
 	}
 
 	public = false
-	if err := auth.AuthorizeFor(nil, guestAbility); denialMessage(err) != pbac.ReasonNoMatchingRolePermission {
+	if err := auth.AuthorizeFor(in, nil, guestAbility); denialMessage(err) != pbac.ReasonNoMatchingRolePermission {
 		t.Fatalf("got %v, want the same check denied after the policy abstains", err)
 	}
 	public = true
-	if err := auth.AuthorizeFor(nil, guestAbility); err != nil {
+	if err := auth.AuthorizeFor(in, nil, guestAbility); err != nil {
 		t.Fatalf("the policy should override the remembered role denial: %v", err)
 	}
 }
@@ -283,21 +283,21 @@ func TestPoliciesFailClosedAndADenialForAnUnmanagedAbilitySkipsFallback(t *testi
 		}
 	})).Context()
 	must(pbac.CreatePolicyEntry(ctx, pbac.PolicySettings{Name: "guard", Audience: pbac.PolicyAll, AllPermissions: true}))
-	ability := pbac.AbilityOr(ctx, "posts.unknown", func(*pbac.Target) error { return nil })
-	if err := auth.AuthorizeFor(user, ability); err != nil {
+	ability := pbac.AbilityOr("posts.unknown", func(context.Context, *pbac.Target) error { return nil })
+	if err := auth.AuthorizeFor(ctx, user, ability); err != nil {
 		t.Fatalf("an allowance for an unmanaged ability should leave it to the fallback: %v", err)
 	}
 
 	mode = pbac.PolicyDeny
-	if err := auth.AuthorizeFor(user, ability); denialMessage(err) != pbac.ReasonPolicyDenied {
+	if err := auth.AuthorizeFor(ctx, user, ability); denialMessage(err) != pbac.ReasonPolicyDenied {
 		t.Fatalf("got %v, want the policy denial for an unmanaged ability", err)
 	}
 	mode, fail = pbac.PolicyAllow, errors.New("policy failed")
-	if err := auth.AuthorizeFor(user, ability); denialMessage(err) != pbac.ReasonPolicyDenied {
+	if err := auth.AuthorizeFor(ctx, user, ability); denialMessage(err) != pbac.ReasonPolicyDenied {
 		t.Fatalf("got %v, want the policy error to deny", err)
 	}
 	fail, panics = nil, true
-	if err := auth.AuthorizeFor(user, ability); denialMessage(err) != pbac.ReasonPolicyDenied {
+	if err := auth.AuthorizeFor(ctx, user, ability); denialMessage(err) != pbac.ReasonPolicyDenied {
 		t.Fatalf("got %v, want the policy panic to deny", err)
 	}
 }

@@ -25,6 +25,8 @@ That's it. Authorization inside a team, a project or a tenant in one call, with 
 
 ## 📦 Installation
 
+Requires Laravel for Go (`go.laravel.com`) v0.3.0. Earlier betas are unsupported.
+
 ```bash
 go get github.com/kirchDev/laravel-go-pbac
 ```
@@ -83,16 +85,18 @@ Register a named `pbac.Condition` in `pbac.Config.Conditions` at startup, then g
 Laravel for Go has no global gate, so a policy asks PBAC and keeps its own rule for abilities PBAC doesn't manage:
 
 ```go
-func UpdatePost(ctx context.Context, post *models.Post) auth.Ability[models.User] {
-	return pbac.AbilityOr(ctx, "posts.update", func(user *models.User) error {
+func UpdatePost(post *models.Post) auth.Ability[models.User] {
+	return pbac.AbilityOr("posts.update", func(_ context.Context, user *models.User) error {
 		return auth.Allow(user.ID == post.UserID) // until posts.update exists
 	}, pbac.TargetOf(post))
 }
 
-if err := auth.Authorize(r, policies.UpdatePost(r, &post)); err != nil {
+if err := auth.Authorize(r, policies.UpdatePost(&post)); err != nil {
 	return web.Fail(err) // 403 with the reason code
 }
 ```
+
+Laravel passes the request context to the ability when it runs. PBAC and the fallback use that context.
 
 `pbac.Inspect` returns `nil` for an ability no permission row names, so your own rule keeps deciding until you create one. `PBAC_MANAGE_EXISTING_PERMISSIONS_ONLY=false` denies those instead, and `PBAC_FALLBACK_TO_POLICIES=false` ignores the fallback. The [guide](docs/1.guides/1.authorize-in-policies.md) covers rolling it out.
 
