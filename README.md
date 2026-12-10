@@ -225,13 +225,21 @@ The package's errors carry an HTTP status (`StatusCode()`): a role or permission
 
 ## 🧹 Cascade behaviour on delete
 
-| When you delete…               | These rows go away automatically                                            |
-| :----------------------------- | :-------------------------------------------------------------------------- |
-| A role                         | Its grants, its assignments and any assignments limited to the role.       |
-| A permission                   | All `role_has_permissions` rows referencing it.                             |
-| A host model (e.g. a user) row | **Not** automatic. `model_has_roles` rows on the morph side are orphaned.   |
+| When you delete…            | These rows go away                                                    |
+| :-------------------------- | :-------------------------------------------------------------------- |
+| A role                      | Its grants, its assignments and any assignments limited to the role.  |
+| A permission                | Its role grants and policy links.                                     |
+| A model with a cleanup hook | Its assignments, lock, context roles and context policies.            |
 
-The host-model side is polymorphic (`model_type` + `model_id`), so no foreign key enforces it. When you delete a model, clear its roles place by place — `pbac.Roles(ctx, &user)` lists them with their `Place()`, and `pbac.SyncRolesIn(ctx, place, &user)` clears one — or prune them periodically.
+Call cleanup in the Laravel for Go `Deleting` hook of each model that holds roles or owns access data as a context.
+
+```go
+func (team *Team) Deleting(ctx context.Context) error {
+    return pbac.CleanupModel(ctx, team)
+}
+```
+
+`model.Delete` runs the hook in the same transaction as the row deletion. Soft-deleting by setting `deleted_at` retains the model's access data. For a `db.Table` delete or raw SQL, call `pbac.CleanupModel` in the same transaction as the delete. You can pass a `*pbac.Target` when you only have the morph type and key. Complete cleanup before reusing the key.
 
 ## ⚙️ Configuration
 
