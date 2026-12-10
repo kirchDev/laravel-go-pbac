@@ -81,11 +81,10 @@ func (p *PBAC) findPermission(ctx context.Context, name string) (*Permission, er
 	}
 
 	permissions, err := db.Table(p.config.Tables.Permissions).
-		On(db.Writer(ctx)).
 		Select("id", "name").
 		WhereEq("name", name).
 		Limit(1).
-		Get[Permission](ctx)
+		Get[Permission](db.Writer(ctx))
 	if err != nil {
 		return nil, err
 	}

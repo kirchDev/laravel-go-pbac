@@ -143,7 +143,7 @@ func TestAFailingConditionLeavesOtherGrantsApplicable(t *testing.T) {
 
 			editor := role(t, ctx, "editor", permission)
 			hold(t, ctx, actor, editor)
-			if err := pbac.Ability[User](ctx, permission, record)(actor); err != nil {
+			if err := pbac.Ability[User](permission, record)(ctx, actor); err != nil {
 				t.Fatalf("the fallback role should allow, got %v", err)
 			}
 		})
