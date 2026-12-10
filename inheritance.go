@@ -11,10 +11,11 @@ import (
 
 type roleAssignment struct {
 	Role
-	HolderType     string `db:"holder_type"`
-	HolderKey      Key    `db:"holder_key"`
-	Inherited      bool   `db:"inherited"`
-	PermissionName string `db:"permission_name"`
+	HolderType     string  `db:"holder_type"`
+	HolderKey      Key     `db:"holder_key"`
+	Inherited      bool    `db:"inherited"`
+	PermissionName string  `db:"permission_name"`
+	Condition      *string `db:"condition"`
 }
 
 // effectiveRoles follows only direct memberships and direct assignments of

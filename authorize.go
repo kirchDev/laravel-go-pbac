@@ -18,13 +18,18 @@ import (
 // It returns a nil Decision when no permission is named ability and
 // [Config.ManageExistingPermissionsOnly] is on: PBAC doesn't manage that
 // ability, so the caller's own rules decide. Within a unit of work, a repeated
-// check is answered from memory, except inside a database transaction.
+// check is answered from memory, except inside a database transaction or
+// when a candidate depends on inheritance or a [Condition]. Pass a record
+// with [TargetOf] so its conditions can be evaluated.
 //
 // Roles of the active contexts count beside the global ones, see
 // [WithContexts]. When target names its contexts, see [HasContexts], a role
 // of a context counts only if the record names that context too.
 func Inspect[A any](ctx context.Context, actor *A, ability string, target ...Target) (*Decision, error) {
-	return From(ctx).inspect(ctx, actorOf(actor), ability, first(target))
+	identity := actorOf(actor)
+	identity.record = actor
+
+	return From(ctx).inspect(ctx, identity, ability, first(target))
 }
 
 // Allows reports whether actor may use ability, for every model or on
@@ -124,14 +129,14 @@ func (p *PBAC) inspect(ctx context.Context, actor Target, ability string, target
 		return decision, nil
 	}
 
-	decision, inherited, err := p.decide(ctx, actor, ability, target, contexts)
+	decision, dynamic, err := p.decide(ctx, actor, ability, target, contexts)
 	if err != nil {
 		return nil, err
 	}
 	if decision != nil {
 		decision.trace.redacted = redacted
 	}
-	if remember && !inherited {
+	if remember && !dynamic {
 		s.rememberDecision(key, decision)
 	}
 	s.remember(decision)
@@ -180,32 +185,36 @@ func (p *PBAC) decide(ctx context.Context, actor Target, ability string, target 
 		return &Decision{reason: ReasonPermissionNotFound, trace: trace}, false, nil
 	}
 
-	role, inherited, err := p.grantingRole(ctx, actor, permission.ID, target, contexts)
+	role, dynamic, err := p.grantingRole(ctx, actor, *permission, target, contexts)
 	if err != nil {
-		return nil, inherited, err
+		return nil, dynamic, err
 	}
 	if role != nil {
 		// The context says where the access came from; both fields are empty
 		// for a global role.
-		trace.add("role_permission_grant",
-			Field{"role_id", role.ID.String()},
-			Field{"role", role.Name},
-			Field{"context_type", role.ContextType},
-			Field{"context_id", role.ContextID},
-			Field{"holder_type", role.HolderType},
-			Field{"holder_id", role.HolderKey.String()},
-		)
+		fields := []Field{
+			{"role_id", role.ID.String()},
+			{"role", role.Name},
+			{"context_type", role.ContextType},
+			{"context_id", role.ContextID},
+			{"holder_type", role.HolderType},
+			{"holder_id", role.HolderKey.String()},
+		}
+		if role.Condition != nil {
+			fields = append(fields, Field{"condition", *role.Condition})
+		}
+		trace.add("role_permission_grant", fields...)
 	}
 	trace.add("role_permission_query", Field{"allowed", role != nil}, Field{"targeted", target != nil})
 
 	if role != nil {
 		trace.add("role_permission_allowed")
 
-		return &Decision{allowed: true, reason: ReasonRolePermissionAllowed, trace: trace}, inherited, nil
+		return &Decision{allowed: true, reason: ReasonRolePermissionAllowed, trace: trace}, dynamic, nil
 	}
 	trace.add("no_matching_role_permission")
 
-	return &Decision{reason: ReasonNoMatchingRolePermission, trace: trace}, inherited, nil
+	return &Decision{reason: ReasonNoMatchingRolePermission, trace: trace}, dynamic, nil
 }
 
 // cacheKey is everything a decision depends on. The active contexts are part

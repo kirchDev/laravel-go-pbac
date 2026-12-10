@@ -20,6 +20,7 @@ type Target struct {
 	// declared is the contexts the record names, and nil for a record that
 	// names none.
 	declared *declaration
+	record   any
 }
 
 // declaration is the contexts a record belongs to. It is resolved when the
@@ -43,8 +44,8 @@ type HasContexts interface {
 }
 
 // TargetOf identifies m by its morph type and its ID field, with the contexts
-// it names when it is a [HasContexts]. It panics when T isn't a model,
-// because that is a bug in the calling code.
+// it names when it is a [HasContexts]. It keeps m for checks that evaluate a
+// [Condition]. It panics when T isn't a model.
 func TargetOf[T any](m *T) Target {
 	field, err := model.KeyField(reflect.TypeFor[T]())
 	if err != nil {
@@ -52,8 +53,9 @@ func TargetOf[T any](m *T) Target {
 	}
 
 	target := Target{
-		Type: model.MorphName[T](),
-		Key:  mustKey(reflect.ValueOf(m).Elem().FieldByIndex(field.Index).Interface()),
+		Type:   model.MorphName[T](),
+		Key:    mustKey(reflect.ValueOf(m).Elem().FieldByIndex(field.Index).Interface()),
+		record: m,
 	}
 	if record, ok := any(m).(HasContexts); ok {
 		target = target.Within(record.PBACContexts()...)

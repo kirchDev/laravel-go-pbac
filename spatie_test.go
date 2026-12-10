@@ -960,3 +960,28 @@ func TestTheCommandIsOptIn(t *testing.T) {
 		AssertFailed().
 		AssertErrorOutputContains("Source table [missing] does not exist.")
 }
+
+func TestSpatieImportCannotReplaceAnExistingConditionalGrant(t *testing.T) {
+	ctx := spatieApp(t, withConfig(func(cfg *pbac.Config) {
+		cfg.Tables = pbacTables()
+		cfg.Conditions = map[string]pbac.Condition{"owner": func(context.Context, any, pbac.Permission, []pbac.Target, any) (bool, error) {
+			return true, nil
+		}}
+	})).Context()
+	seedSpatie(t, ctx)
+	editor := role(t, ctx, "editor", "posts.delete")
+	check(t, editor.GivePermissionToWhen(ctx, "posts.update", "owner"))
+	existingEditor := &User{ID: 1}
+	hold(t, ctx, existingEditor, editor)
+
+	result, err := pbac.MigrateFromSpatie(ctx, options(func(o *pbac.SpatieOptions) { o.Commit = true }))
+	if err == nil || result.Committed {
+		t.Fatalf("the import should reject the conditional grant, got %+v and %v", result, err)
+	}
+	if must(pbac.FindPermission(ctx, "tokens.create")) != nil || len(must(pbac.Roles(ctx, &User{ID: 10}))) != 0 {
+		t.Fatal("the failed import left changes behind")
+	}
+	if !allows(t, ctx, existingEditor, "posts.update", pbac.TargetOf(&Post{ID: 1})) || allows(t, ctx, existingEditor, "posts.update") {
+		t.Fatal("the failed import changed the existing grant")
+	}
+}

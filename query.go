@@ -29,13 +29,13 @@ func (p *PBAC) untargeted(q *db.Query) *db.Query {
 		WhereNull("role_permissions." + p.config.Columns.TargetMorphKey)
 }
 
-// grantingRole returns the first matching live assignment and whether any
-// matching candidate depends on inheritance, including a dead holder.
-func (p *PBAC) grantingRole(ctx context.Context, actor Target, permission Key, target *Target, contexts []Target) (*roleAssignment, bool, error) {
+// grantingRole returns the first matching live assignment and whether a
+// candidate depends on inheritance or a condition.
+func (p *PBAC) grantingRole(ctx context.Context, actor Target, permission Permission, target *Target, contexts []Target) (*roleAssignment, bool, error) {
 	columns := p.config.Columns
 
 	query := p.roleGrants(p.effectiveRoles(actor, contexts)).
-		WhereEq("role_permissions."+columns.PermissionPivotKey, permission.bind()).
+		WhereEq("role_permissions."+columns.PermissionPivotKey, permission.ID.bind()).
 		WhereGroup(func(q *db.Query) *db.Query {
 			q = q.WhereGroup(p.untargeted)
 			if target != nil {
@@ -48,24 +48,33 @@ func (p *PBAC) grantingRole(ctx context.Context, actor Target, permission Key, t
 			return q
 		})
 
-	query = query.OrderBy("roles.id").OrderBy("sources.inherited").OrderBy("sources.holder_type").OrderBy("sources.holder_key")
-	if len(contexts) == 0 {
-		query = query.Limit(1)
-	}
+	query = query.Select("role_permissions.condition").
+		OrderBy("roles.id").OrderBy("sources.inherited").OrderBy("sources.holder_type").OrderBy("sources.holder_key")
 	roles, inherited, err := liveAssignments(ctx, query)
-	if err != nil || len(roles) == 0 {
+	if err != nil {
 		return nil, inherited, err
 	}
 
-	return &roles[0], inherited, nil
+	dynamic := inherited
+	for _, role := range roles {
+		dynamic = dynamic || role.Condition != nil
+	}
+	for _, role := range roles {
+		if role.Condition == nil || p.conditionAllows(ctx, *role.Condition, actor.record, permission, target) {
+			return &role, dynamic, nil
+		}
+	}
+
+	return nil, dynamic, nil
 }
 
-// untargetedPermissionNames returns the names of the permissions actor's
-// roles that count in the active contexts grant for every model, sorted.
+// untargetedPermissionNames returns sorted names of unconditional grants for
+// every model from the actor's roles that count in the active contexts.
 func (p *PBAC) untargetedPermissionNames(ctx context.Context, actor Target) ([]string, error) {
 	s := p.config.Schema
 	query := p.roleGrants(p.effectiveRoles(actor, activeContexts(ctx))).
 		Join(s.Tables.Permissions+" as permissions", "role_permissions."+s.Columns.PermissionPivotKey, "=", "permissions.id").
+		WhereNull("role_permissions.condition").
 		WhereNotNull("permissions.name").
 		WhereNe("permissions.name", "").
 		Select("permissions.name as permission_name").
