@@ -42,12 +42,13 @@ func (p *PBAC) Register(app *laravel.Registrar) error {
 	if err := cfg.validate(); err != nil {
 		return err
 	}
+	cfg.Policies = maps.Clone(cfg.Policies)
 	cfg.Conditions = maps.Clone(cfg.Conditions)
 	p.config = cfg
 
 	app.Services(p)
 	app.Migrations(migrations.For(cfg.Schema)...)
-	app.Commands(&assignRole{pbac: p}, &revokeRole{pbac: p})
+	app.Commands(&assignRole{pbac: p}, &revokeRole{pbac: p}, &policyCommand{pbac: p})
 	if cfg.SpatieMigrationCommand {
 		app.Commands(&migrateFromSpatie{pbac: p})
 	}
@@ -64,6 +65,7 @@ func From(ctx context.Context) *PBAC {
 // Config returns the settings the package runs with.
 func (p *PBAC) Config() Config {
 	cfg := p.config
+	cfg.Policies = maps.Clone(cfg.Policies)
 	cfg.Conditions = maps.Clone(cfg.Conditions)
 
 	return cfg

@@ -42,13 +42,17 @@ func (p *PBAC) insert(ctx context.Context, table string, row db.Values) (Key, er
 	now := date.Now(ctx)
 	row["created_at"], row["updated_at"] = now, now
 
+	return p.insertRow(ctx, db.Table(table), row)
+}
+
+func (p *PBAC) insertRow(ctx context.Context, table *db.Query, row db.Values) (Key, error) {
 	if key := generateKey(p.config.Keys.Primary); !key.IsZero() {
 		row["id"] = key.bind()
 
-		return key, db.Table(table).Insert(ctx, row)
+		return key, table.Insert(ctx, row)
 	}
 
-	id, err := db.Table(table).InsertGetID(ctx, row)
+	id, err := table.InsertGetID(ctx, row)
 
 	return IntKey(id), err
 }
@@ -63,12 +67,21 @@ func (p *PBAC) findPermission(ctx context.Context, name string) (*Permission, er
 	// Inside a transaction another check's answer may predate a write the
 	// transaction has made or is about to undo, so nothing is remembered.
 	remember := !db.InTransaction(ctx)
-	s := storeOf(ctx)
-	if permission, ok := s.permission(name); ok && remember {
-		return permission, nil
+	var s *store
+	var key lookupKey
+	var revision uint64
+	if remember {
+		s = storeOf(ctx)
+		key = lookupKey{db.From(ctx).Pool(), name}
+		permission, ok, readAt := s.permission(key)
+		if ok {
+			return permission, nil
+		}
+		revision = readAt
 	}
 
 	permissions, err := db.Table(p.config.Tables.Permissions).
+		On(db.Writer(ctx)).
 		Select("id", "name").
 		WhereEq("name", name).
 		Limit(1).
@@ -82,7 +95,7 @@ func (p *PBAC) findPermission(ctx context.Context, name string) (*Permission, er
 		permission = &permissions[0]
 	}
 	if remember {
-		s.rememberPermission(name, permission)
+		s.rememberPermission(key, permission, revision)
 	}
 
 	return permission, nil

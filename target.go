@@ -44,8 +44,8 @@ type HasContexts interface {
 }
 
 // TargetOf identifies m by its morph type and its ID field, with the contexts
-// it names when it is a [HasContexts]. It keeps m for checks that evaluate a
-// [Condition]. It panics when T isn't a model.
+// it names when it is a [HasContexts]. Access policies and grant conditions
+// receive m as the original record. TargetOf panics when T isn't a model.
 func TargetOf[T any](m *T) Target {
 	field, err := model.KeyField(reflect.TypeFor[T]())
 	if err != nil {
@@ -58,10 +58,22 @@ func TargetOf[T any](m *T) Target {
 		record: m,
 	}
 	if record, ok := any(m).(HasContexts); ok {
-		target = target.Within(record.PBACContexts()...)
+		target.declared = declaredContexts(record)
 	}
 
 	return target
+}
+
+func declaredContexts(record HasContexts) (declared *declaration) {
+	defer func() {
+		if declared == nil {
+			_ = recover()
+			declared = &declaration{err: &InvalidContextError{Reason: "could not resolve the record's contexts"}}
+		}
+	}()
+	set, err := contextSet(record.PBACContexts())
+
+	return &declaration{contexts: set, err: err}
 }
 
 // Within returns the target as a record that belongs to contexts, each a
@@ -69,8 +81,8 @@ func TargetOf[T any](m *T) Target {
 // is a record that belongs to none, for which only global roles count; a
 // target it was never called on is not limited by contexts at all.
 //
-// A context that can't be used makes every check on the record return a
-// [*InvalidContextError] instead of a decision.
+// A context that can't be used makes every check on the record deny with
+// [ReasonPolicyDenied].
 func (t Target) Within(contexts ...any) Target {
 	set, err := contextSet(contexts)
 	t.declared = &declaration{contexts: set, err: err}

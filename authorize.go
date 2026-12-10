@@ -13,23 +13,27 @@ import (
 )
 
 // Inspect decides whether actor may use ability, for every model or on
-// target. actor is a model, such as &user, or a *Target.
+// target. actor is a model, such as &user, a *Target, or nil for a guest.
 //
 // It returns a nil Decision when no permission is named ability and
-// [Config.ManageExistingPermissionsOnly] is on: PBAC doesn't manage that
-// ability, so the caller's own rules decide. Within a unit of work, a repeated
-// check is answered from memory, except inside a database transaction or
-// when a candidate depends on inheritance or a [Condition]. Pass a record
-// with [TargetOf] so its conditions can be evaluated.
+// [Config.ManageExistingPermissionsOnly] is on, unless an access policy
+// denies it first. Access policies run on every check. Role decisions may
+// be reused within the unit of work, except inside a database transaction
+// or when a candidate depends on inheritance or a [Condition]. Pass a
+// record with [TargetOf] so callbacks can use it.
 //
 // Roles of the active contexts count beside the global ones, see
 // [WithContexts]. When target names its contexts, see [HasContexts], a role
 // of a context counts only if the record names that context too.
 func Inspect[A any](ctx context.Context, actor *A, ability string, target ...Target) (*Decision, error) {
+	p := From(ctx)
+	if actor == nil {
+		return p.inspect(ctx, nil, nil, ability, first(target))
+	}
 	identity := actorOf(actor)
 	identity.record = actor
 
-	return From(ctx).inspect(ctx, identity, ability, first(target))
+	return p.inspect(ctx, actor, &identity, ability, first(target))
 }
 
 // Allows reports whether actor may use ability, for every model or on
@@ -62,10 +66,21 @@ func Ability[U any](ctx context.Context, ability string, target ...Target) auth.
 //		}, pbac.TargetOf(post))
 //	}
 //
-// Until a permission named ability exists, fallback keeps deciding; from then
-// on PBAC does. With [Config.FallbackToPolicies] off or a nil fallback, an
-// ability PBAC doesn't manage is denied with pbac.permission_not_found.
+// Access policy denials apply even to an ability with no matching permission.
+// With [Config.FallbackToPolicies] off or a nil fallback, an ability PBAC
+// leaves undecided is denied with pbac.permission_not_found.
 func AbilityOr[U any](ctx context.Context, ability string, fallback auth.Ability[U], target ...Target) auth.Ability[U] {
+	return auth.Ability[U](GuestAbilityOr(ctx, ability, auth.GuestAbility[U](fallback), target...))
+}
+
+// GuestAbility is [Ability] for a check that also runs for guests.
+func GuestAbility[U any](ctx context.Context, ability string, target ...Target) auth.GuestAbility[U] {
+	return GuestAbilityOr[U](ctx, ability, nil, target...)
+}
+
+// GuestAbilityOr is [AbilityOr] for a check that also runs for guests.
+// The fallback receives a nil actor when the guest's ability is undecided.
+func GuestAbilityOr[U any](ctx context.Context, ability string, fallback auth.GuestAbility[U], target ...Target) auth.GuestAbility[U] {
 	return func(user *U) error {
 		decision, err := Inspect(ctx, user, ability, target...)
 		if err != nil {
@@ -106,27 +121,45 @@ func TraceRedacted(ctx context.Context) bool {
 	return app.Env == config.Production && !app.Debug
 }
 
-func (p *PBAC) inspect(ctx context.Context, actor Target, ability string, target *Target) (*Decision, error) {
-	contexts, err := countingContexts(ctx, target)
-	if err != nil {
-		return nil, err
-	}
-
+func (p *PBAC) inspect(ctx context.Context, original any, actor *Target, ability string, target *Target) (*Decision, error) {
 	s := storeOf(ctx)
 	redacted := TraceRedacted(ctx)
+	finish := func(decision *Decision) {
+		s.remember(decision)
+		p.log(ctx, actor, ability, decision)
+	}
+	contexts, err := countingContexts(ctx, target)
+	if err != nil {
+		decision := policyLoadFailed().withRedaction(redacted)
+		finish(decision)
+
+		return decision, nil
+	}
+	if decision := p.inspectPolicies(ctx, original, ability, target, contexts); decision != nil {
+		decision = decision.withRedaction(redacted)
+		finish(decision)
+
+		return decision, nil
+	}
+
 	// Inside a transaction a remembered decision may predate a write the
 	// transaction has made, and a fresh one may rest on a write it is about to
 	// undo, so nothing is answered from memory and nothing is remembered.
 	remember := !db.InTransaction(ctx)
-	key := cacheKey(ctx, actor, ability, target)
+	var key lookupKey
+	var revision uint64
+	if remember {
+		key = lookupKey{db.From(ctx).Pool(), cacheKey(ctx, actor, ability, target)}
+		decision, ok, readAt := s.decision(key)
+		if ok {
+			if decision != nil {
+				decision = decision.withRedaction(redacted)
+			}
+			s.remember(decision)
 
-	if decision, ok := s.decision(key); ok && remember {
-		if decision != nil {
-			decision = decision.withRedaction(redacted)
+			return decision, nil
 		}
-		s.remember(decision)
-
-		return decision, nil
+		revision = readAt
 	}
 
 	decision, dynamic, err := p.decide(ctx, actor, ability, target, contexts)
@@ -137,10 +170,9 @@ func (p *PBAC) inspect(ctx context.Context, actor Target, ability string, target
 		decision.trace.redacted = redacted
 	}
 	if remember && !dynamic {
-		s.rememberDecision(key, decision)
+		s.rememberDecision(key, decision, revision)
 	}
-	s.remember(decision)
-	p.log(ctx, actor, ability, decision)
+	finish(decision)
 
 	return decision, nil
 }
@@ -169,7 +201,7 @@ func countingContexts(ctx context.Context, target *Target) ([]Target, error) {
 	return counting, nil
 }
 
-func (p *PBAC) decide(ctx context.Context, actor Target, ability string, target *Target, contexts []Target) (*Decision, bool, error) {
+func (p *PBAC) decide(ctx context.Context, actor *Target, ability string, target *Target, contexts []Target) (*Decision, bool, error) {
 	var trace Trace
 
 	permission, err := p.findPermission(ctx, ability)
@@ -185,9 +217,13 @@ func (p *PBAC) decide(ctx context.Context, actor Target, ability string, target 
 		return &Decision{reason: ReasonPermissionNotFound, trace: trace}, false, nil
 	}
 
-	role, dynamic, err := p.grantingRole(ctx, actor, *permission, target, contexts)
-	if err != nil {
-		return nil, dynamic, err
+	var role *roleAssignment
+	var dynamic bool
+	if actor != nil {
+		role, dynamic, err = p.grantingRole(ctx, *actor, *permission, target, contexts)
+		if err != nil {
+			return nil, dynamic, err
+		}
 	}
 	if role != nil {
 		// The context says where the access came from; both fields are empty
@@ -221,7 +257,7 @@ func (p *PBAC) decide(ctx context.Context, actor Target, ability string, target 
 // of it, so a decision made in one set of contexts is never reused in
 // another, and so is what the record says about its contexts: a record that
 // names none is not one that says nothing.
-func cacheKey(ctx context.Context, actor Target, ability string, target *Target) string {
+func cacheKey(ctx context.Context, actor *Target, ability string, target *Target) string {
 	var key strings.Builder
 	// Each part carries its length, so no value can run into the next one.
 	part := func(s string) {
@@ -239,8 +275,12 @@ func cacheKey(ctx context.Context, actor Target, ability string, target *Target)
 		key.WriteByte(']')
 	}
 
-	part(actor.Type)
-	part(actor.Key.String())
+	if actor == nil {
+		key.WriteByte('-')
+	} else {
+		part(actor.Type)
+		part(actor.Key.String())
+	}
 	part(ability)
 	set(activeContexts(ctx))
 	switch {
@@ -261,7 +301,7 @@ func cacheKey(ctx context.Context, actor Target, ability string, target *Target)
 
 // log writes a fresh decision to the application's log when the settings ask
 // for it.
-func (p *PBAC) log(ctx context.Context, actor Target, ability string, decision *Decision) {
+func (p *PBAC) log(ctx context.Context, actor *Target, ability string, decision *Decision) {
 	cfg := p.config
 	if decision == nil || !cfg.LogDecisions || cfg.LogOn == LogDenials && decision.Allowed() {
 		return
@@ -272,11 +312,15 @@ func (p *PBAC) log(ctx context.Context, actor Target, ability string, decision *
 	for i, c := range active {
 		contexts[i] = c.String()
 	}
+	subject := "guest"
+	if actor != nil {
+		subject = actor.String()
+	}
 	slog.Default().Log(ctx, cfg.LogLevel, "pbac.decision",
 		"allowed", decision.Allowed(),
 		"reason", decision.Reason(),
 		"ability", ability,
-		"actor", actor.String(),
+		"actor", subject,
 		"contexts", contexts,
 		"trace", decision.Trace().Formatted(),
 	)
