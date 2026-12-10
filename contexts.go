@@ -118,7 +118,15 @@ func contextOf(c any) (Target, reflect.Value, error) {
 	if err != nil {
 		return Target{}, none, &InvalidContextError{Reason: err.Error()}
 	}
-	key, err := KeyOf(value.Elem().FieldByIndex(field.Index).Interface())
+	// The ID may be promoted from an embedded pointer, which is nil in a
+	// model nobody filled.
+	id, err := value.Elem().FieldByIndexErr(field.Index)
+	if err != nil {
+		return Target{}, none, &InvalidContextError{
+			Reason: fmt.Sprintf("a context needs a key, but the embedded struct that holds the ID of %T is nil", c),
+		}
+	}
+	key, err := KeyOf(id.Interface())
 	if err != nil {
 		return Target{}, none, &InvalidContextError{Reason: err.Error()}
 	}

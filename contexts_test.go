@@ -142,6 +142,32 @@ type Squad struct {
 
 func (Squad) MorphName() string { return "team" }
 
+// Record holds the key of the models that embed it.
+type Record struct {
+	ID int64
+}
+
+// Tenant takes its key from an embedded pointer, which is nil until set.
+type Tenant struct {
+	*Record
+	Name string
+}
+
+func TestAContextWhoseKeyIsNotThereIsAnError(t *testing.T) {
+	t.Parallel()
+	ctx := newApp(t).Context()
+	before := within(t, ctx, &Tenant{Record: &Record{ID: 3}})
+
+	got, err := pbac.WithContexts(before, &Tenant{Name: "a"})
+	var invalid *pbac.InvalidContextError
+	if !errors.As(err, &invalid) {
+		t.Fatalf("got %v, want an invalid-context error", err)
+	}
+	if active := pbac.Contexts(got); len(active) != 1 || active[0].String() != "tenant:3" {
+		t.Fatalf("got %v, want the previous contexts to stay active", active)
+	}
+}
+
 func TestARecordsContextsLimitWhichContextRolesCount(t *testing.T) {
 	t.Parallel()
 	ctx := newApp(t).Context()
@@ -212,8 +238,9 @@ func TestAnInvalidDeclaredContextFailsTheCheck(t *testing.T) {
 	hold(t, ctx, user, role(t, ctx, "support", "projects.view"))
 
 	for name, target := range map[string]pbac.Target{
-		"a model without a key": pbac.TargetOf(&Project{ID: 1, Teams: []int64{0}}),
-		"differing copies":      pbac.Target{Type: "project", Key: pbac.IntKey(1)}.Within(&Team{ID: 7, Name: "a"}, &Team{ID: 7}),
+		"a model without a key":  pbac.TargetOf(&Project{ID: 1, Teams: []int64{0}}),
+		"differing copies":       pbac.Target{Type: "project", Key: pbac.IntKey(1)}.Within(&Team{ID: 7, Name: "a"}, &Team{ID: 7}),
+		"a key that isn't there": pbac.Target{Type: "project", Key: pbac.IntKey(1)}.Within(&Tenant{Name: "a"}),
 	} {
 		decision, err := pbac.Inspect(ctx, user, "projects.view", target)
 		var invalid *pbac.InvalidContextError
