@@ -40,6 +40,52 @@ func TestStoredAccessPolicyDeniesWithoutRegisteredCode(t *testing.T) {
 	}
 }
 
+func TestAccessPolicyDenialOverridesAConditionalRoleGrant(t *testing.T) {
+	t.Parallel()
+	const ability = "posts.update"
+	user := &User{ID: 1}
+	actor := &pbac.Target{Type: "user", Key: pbac.IntKey(1)}
+	post := &Post{ID: 2}
+	owner := true
+	archived := false
+	ctx := newApp(t, withConfig(func(cfg *pbac.Config) {
+		cfg.Conditions = map[string]pbac.Condition{
+			"owner": func(_ context.Context, givenActor any, _ pbac.Permission, _ []pbac.Target, record any) (bool, error) {
+				return owner && givenActor == actor && record == post, nil
+			},
+		}
+		cfg.Policies = map[string]pbac.AccessPolicy{
+			"archived": func(context.Context, any, string, []pbac.Target, any) (pbac.PolicyResult, error) {
+				if archived {
+					return pbac.PolicyDeny, nil
+				}
+
+				return pbac.PolicyAbstain, nil
+			},
+		}
+	})).Context()
+	editor := role(t, ctx, "editor")
+	check(t, editor.GivePermissionToWhen(ctx, ability, "owner"))
+	hold(t, ctx, user, editor)
+	must(pbac.CreatePolicyEntry(ctx, pbac.PolicySettings{
+		Name: "archived", Audience: pbac.PolicyUsers, Permissions: []string{ability},
+	}))
+	target := pbac.TargetOf(post)
+
+	if got := must(pbac.Inspect(ctx, actor, ability, target)).Reason(); got != pbac.ReasonRolePermissionAllowed {
+		t.Fatalf("with the policy abstaining, got %s, want a conditional role grant", got)
+	}
+	archived = true
+	if got := must(pbac.Inspect(ctx, actor, ability, target)).Reason(); got != pbac.ReasonPolicyDenied {
+		t.Fatalf("with the post archived, got %s, want a policy denial", got)
+	}
+	archived = false
+	owner = false
+	if got := must(pbac.Inspect(ctx, actor, ability, target)).Reason(); got != pbac.ReasonNoMatchingRolePermission {
+		t.Fatalf("with the policy abstaining and the condition now false, got %s, want no matching role grant", got)
+	}
+}
+
 func TestGuestAbilityUsesTheOriginalRecordAndReevaluatesThePolicy(t *testing.T) {
 	t.Parallel()
 	post := &Post{ID: 1}

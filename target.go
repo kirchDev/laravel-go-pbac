@@ -44,8 +44,8 @@ type HasContexts interface {
 }
 
 // TargetOf identifies m by its morph type and its ID field, with the contexts
-// it names when it is a [HasContexts]. Access policies receive m as the
-// original record. TargetOf panics when T isn't a model.
+// it names when it is a [HasContexts]. Access policies and grant conditions
+// receive m as the original record. TargetOf panics when T isn't a model.
 func TargetOf[T any](m *T) Target {
 	field, err := model.KeyField(reflect.TypeFor[T]())
 	if err != nil {

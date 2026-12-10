@@ -1,6 +1,8 @@
 package pbac_test
 
 import (
+	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"testing"
@@ -11,6 +13,19 @@ import (
 
 	"github.com/kirchDev/laravel-go-pbac"
 )
+
+func TestConditionRegistrationRefusesAnEmptyNameOrNilCallback(t *testing.T) {
+	allow := func(context.Context, any, pbac.Permission, []pbac.Target, any) (bool, error) {
+		return true, nil
+	}
+	for _, conditions := range []map[string]pbac.Condition{{"": allow}, {"owner": nil}} {
+		err := startWith(nil, func(cfg *pbac.Config) { cfg.Conditions = conditions })
+		var configErr *pbac.ConfigError
+		if !errors.As(err, &configErr) || configErr.Setting != "Conditions" {
+			t.Fatalf("invalid condition registration returned %v", err)
+		}
+	}
+}
 
 func startWith(env map[string]string, change func(cfg *pbac.Config)) error {
 	_, err := laravel.New(laravel.Options{

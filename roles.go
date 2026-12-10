@@ -3,6 +3,7 @@ package pbac
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"go.laravel.com/date"
 	"go.laravel.com/db"
@@ -308,57 +309,87 @@ func isLookupFailure(err error) bool {
 	return errors.As(err, &notFound) || errors.As(err, &noPlace)
 }
 
-// grant is the grant table's row for permission, for every model or only for
-// target.
-func (p *PBAC) grant(role Role, permission Permission, target *Target) *db.Query {
+func (p *PBAC) grantKey(role, permission any, target *Target) db.Values {
 	columns := p.config.Columns
-	q := db.Table(p.config.Tables.RoleHasPermissions).
-		WhereEq(columns.RolePivotKey, role.ID.bind()).
-		WhereEq(columns.PermissionPivotKey, permission.ID.bind())
-	if target == nil {
-		return q.WhereNull("target_type").WhereNull(columns.TargetMorphKey)
+	key := db.Values{
+		columns.RolePivotKey:       role,
+		columns.PermissionPivotKey: permission,
+		"target_type":              nil,
+		columns.TargetMorphKey:     nil,
+	}
+	if target != nil {
+		key["target_type"], key[columns.TargetMorphKey] = target.Type, target.Key.bind()
 	}
 
-	return q.WhereEq("target_type", target.Type).WhereEq(columns.TargetMorphKey, target.Key.bind())
+	return key
 }
 
-// GivePermissionTo grants permission to the role, for every model or only for
-// target. It creates the permission when none has that name, and granting it
-// again changes nothing.
+// GivePermissionTo grants permission to the role unconditionally, for every
+// model or only for target. It creates the permission when none has that name.
+// To replace a conditional grant, revoke it first.
 func (r Role) GivePermissionTo(ctx context.Context, permission string, target ...Target) error {
+	return r.givePermissionTo(ctx, permission, nil, first(target))
+}
+
+// GivePermissionToWhen grants permission subject to a registered condition,
+// for every model or only for target. The same grant and condition can be
+// given again. Revoke the grant to change its condition.
+func (r Role) GivePermissionToWhen(ctx context.Context, permission, condition string, target ...Target) error {
+	if From(ctx).config.Conditions[condition] == nil {
+		return &UnknownConditionError{Name: condition}
+	}
+
+	return r.givePermissionTo(ctx, permission, &condition, first(target))
+}
+
+func (r Role) givePermissionTo(ctx context.Context, permission string, condition *string, target *Target) error {
 	p := From(ctx)
 	found, err := p.findOrCreatePermission(ctx, permission)
 	if err != nil {
 		return err
 	}
-
-	t := first(target)
-	exists, err := p.grant(r, found, t).Exists(ctx)
-	if err != nil || exists {
-		return err
-	}
-
-	columns := p.config.Columns
-	row := db.Values{
-		columns.RolePivotKey:       r.ID.bind(),
-		columns.PermissionPivotKey: found.ID.bind(),
-		"target_type":              nil,
-		columns.TargetMorphKey:     nil,
-	}
-	if t != nil {
-		row["target_type"], row[columns.TargetMorphKey] = t.Type, t.Key.bind()
-	}
-	err = db.Table(p.config.Tables.RoleHasPermissions).Insert(ctx, row)
+	err = db.Transaction(ctx, func(ctx context.Context) error {
+		return p.ensureGrant(ctx, r.ID.bind(), found.ID.bind(), condition, target)
+	})
 	ForgetCached(ctx)
-	if db.IsUniqueViolation(err) {
-		return nil
-	}
 
 	return err
 }
 
+// ensureGrant runs in a write transaction. Nullable target columns do not
+// always enforce uniqueness for broad grants, so writers sharing the schema
+// serialize on the role row. SQLite serializes write transactions instead.
+func (p *PBAC) ensureGrant(ctx context.Context, role, permission any, condition *string, target *Target) error {
+	if _, err := db.Table(p.config.Tables.Roles).WhereEq("id", role).LockForUpdate().Pluck[Key](ctx, "id"); err != nil {
+		return err
+	}
+
+	row := p.grantKey(role, permission, target)
+	table := db.Table(p.config.Tables.RoleHasPermissions)
+	type storedGrant struct {
+		Condition *string `db:"condition"`
+	}
+	grants, err := matching(table, row).LockForUpdate().Select("condition").Get[storedGrant](ctx)
+	if err != nil {
+		return err
+	}
+	for _, grant := range grants {
+		if (grant.Condition == nil) != (condition == nil) || deref(grant.Condition) != deref(condition) {
+			return &GrantConditionConflictError{Role: fmt.Sprint(role), Permission: fmt.Sprint(permission)}
+		}
+	}
+	if len(grants) != 0 {
+		return nil
+	}
+
+	row["condition"] = condition
+
+	return table.Insert(ctx, row)
+}
+
 // RevokePermissionTo revokes the grant that [Role.GivePermissionTo] made with
-// the same arguments. Revoking a grant the role doesn't have changes nothing.
+// the same permission and target, regardless of condition. Revoking a grant
+// the role doesn't have changes nothing.
 func (r Role) RevokePermissionTo(ctx context.Context, permission string, target ...Target) error {
 	p := From(ctx)
 	found, err := p.findPermission(ctx, permission)
@@ -366,7 +397,7 @@ func (r Role) RevokePermissionTo(ctx context.Context, permission string, target 
 		return err
 	}
 
-	_, err = p.grant(r, *found, first(target)).Delete(ctx)
+	_, err = matching(db.Table(p.config.Tables.RoleHasPermissions), p.grantKey(r.ID.bind(), found.ID.bind(), first(target))).Delete(ctx)
 	ForgetCached(ctx)
 
 	return err
@@ -374,7 +405,8 @@ func (r Role) RevokePermissionTo(ctx context.Context, permission string, target 
 
 // HasPermissionTo reports whether the role has exactly this grant. A grant
 // for every model doesn't count for a target here; the checks, such as
-// [Allows], are what combine them.
+// [Allows], are what combine them. The grant's condition does not affect
+// this lookup.
 func (r Role) HasPermissionTo(ctx context.Context, permission string, target ...Target) (bool, error) {
 	p := From(ctx)
 	found, err := p.findPermission(ctx, permission)
@@ -382,7 +414,7 @@ func (r Role) HasPermissionTo(ctx context.Context, permission string, target ...
 		return false, err
 	}
 
-	return p.grant(r, *found, first(target)).Exists(ctx)
+	return matching(db.Table(p.config.Tables.RoleHasPermissions), p.grantKey(r.ID.bind(), found.ID.bind(), first(target))).Exists(ctx)
 }
 
 // Delete deletes the role, and with it its grants and its assignments.

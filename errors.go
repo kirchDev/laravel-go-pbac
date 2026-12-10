@@ -89,6 +89,33 @@ func (e *PolicyEntryNotFoundError) Error() string {
 // StatusCode is 404.
 func (*PolicyEntryNotFoundError) StatusCode() int { return http.StatusNotFound }
 
+// UnknownConditionError is a grant that names a condition the application
+// did not register.
+type UnknownConditionError struct {
+	Name string
+}
+
+func (e *UnknownConditionError) Error() string {
+	return fmt.Sprintf("pbac: permission condition %q is not registered", e.Name)
+}
+
+// StatusCode is 422.
+func (*UnknownConditionError) StatusCode() int { return http.StatusUnprocessableEntity }
+
+// GrantConditionConflictError reports that a role already grants a permission
+// for the same target with a different condition.
+type GrantConditionConflictError struct {
+	Role       string
+	Permission string
+}
+
+func (e *GrantConditionConflictError) Error() string {
+	return fmt.Sprintf("pbac: role %s already grants permission %s with a different condition; revoke the grant before changing it", e.Role, e.Permission)
+}
+
+// StatusCode is 409.
+func (*GrantConditionConflictError) StatusCode() int { return http.StatusConflict }
+
 // InvalidScopeError is a console command whose flags don't name exactly one
 // place.
 type InvalidScopeError struct {
