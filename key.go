@@ -21,7 +21,7 @@ const (
 	KeyULID = migrations.ULID
 )
 
-// Key is a role, permission, organisation or model key: an integer, or a
+// Key is a role, permission or model key: an integer, or a
 // UUID or ULID as text. The zero Key is no key, which the database stores as
 // NULL.
 type Key struct {

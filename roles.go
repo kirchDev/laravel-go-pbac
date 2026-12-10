@@ -8,12 +8,24 @@ import (
 	"go.laravel.com/db"
 )
 
-// Role is a role. OrganisationID is the zero Key for a global role, and
-// always while organisations are disabled.
+// Role is a role. It is global, or it belongs to exactly one context, which
+// is fixed when the role is created.
 type Role struct {
-	ID             Key    `db:"id" json:"id"`
-	OrganisationID Key    `db:"organisation_id" json:"organisation_id"`
-	Name           string `db:"name" json:"name"`
+	ID   Key    `db:"id" json:"id"`
+	Name string `db:"name" json:"name"`
+	// ContextType and ContextID are the morph type and the key, as text, of
+	// the context the role belongs to. Both are empty for a global role.
+	ContextType string `db:"context_type" json:"context_type"`
+	ContextID   string `db:"context_id" json:"context_id"`
+}
+
+// Place returns where the role lives: [Global], or the context it belongs to.
+func (r Role) Place() Place {
+	if r.ContextType == "" {
+		return Global()
+	}
+
+	return Place{context: Target{Type: r.ContextType, Key: TextKey(r.ContextID)}}
 }
 
 // Permission is a permission, which a role is granted for every model or
@@ -47,8 +59,11 @@ func FindPermission(ctx context.Context, name string) (*Permission, error) {
 }
 
 func (p *PBAC) findPermission(ctx context.Context, name string) (*Permission, error) {
+	// Inside a transaction another check's answer may predate a write the
+	// transaction has made or is about to undo, so nothing is remembered.
+	remember := !db.InTransaction(ctx)
 	s := storeOf(ctx)
-	if permission, ok := s.permission(name); ok {
+	if permission, ok := s.permission(name); ok && remember {
 		return permission, nil
 	}
 
@@ -65,7 +80,9 @@ func (p *PBAC) findPermission(ctx context.Context, name string) (*Permission, er
 	if len(permissions) > 0 {
 		permission = &permissions[0]
 	}
-	s.rememberPermission(name, permission)
+	if remember {
+		s.rememberPermission(name, permission)
+	}
 
 	return permission, nil
 }
@@ -114,27 +131,31 @@ func deref[T any](v *T) T {
 
 // roles is the query for roles, reading the columns a [Role] holds.
 func (p *PBAC) roles() *db.Query {
-	return db.Table(p.config.Tables.Roles).Select(p.roleColumns("")...)
+	return roleColumns(db.Table(p.config.Tables.Roles), "")
 }
 
-// inScope limits q to roles in organisation, or to global roles for the
-// zero Key. While organisations are disabled, every role is in scope.
-func (p *PBAC) inScope(q *db.Query, organisation Key) *db.Query {
-	if !p.config.OrganisationEnabled {
-		return q
-	}
-	column := p.config.Columns.OrganisationForeignKey
-	if organisation.IsZero() {
-		return q.WhereNull(column)
-	}
-
-	return q.WhereEq(column, organisation.bind())
+// roleColumns selects the columns a [Role] reads, from a table whose columns
+// prefix names. A global role's NULL context reads as empty text.
+func roleColumns(q *db.Query, prefix string) *db.Query {
+	return q.Select(prefix+"id", prefix+"name").
+		SelectRaw("COALESCE(" + prefix + "context_type, '') AS context_type").
+		SelectRaw("COALESCE(" + prefix + "context_id, '') AS context_id")
 }
 
-// findRole returns the role named name in organisation, the global one for
-// the zero Key, or nil when there is none.
-func (p *PBAC) findRole(ctx context.Context, name string, organisation Key) (*Role, error) {
-	roles, err := p.inScope(p.roles().WhereEq("name", name), organisation).Limit(1).Get[Role](ctx)
+// inPlace limits q to the roles of place, from a table whose columns prefix
+// names.
+func inPlace(q *db.Query, place Place, prefix string) *db.Query {
+	if place.global {
+		return q.WhereNull(prefix + "context_type").WhereNull(prefix + "context_id")
+	}
+
+	return q.WhereEq(prefix+"context_type", place.context.Type).
+		WhereEq(prefix+"context_id", place.context.Key.String())
+}
+
+// findRole returns the role named name in place, or nil when there is none.
+func (p *PBAC) findRole(ctx context.Context, name string, place Place) (*Role, error) {
+	roles, err := inPlace(p.roles().WhereEq("name", name), place, "").Limit(1).Get[Role](ctx)
 	if err != nil || len(roles) == 0 {
 		return nil, err
 	}
@@ -145,141 +166,121 @@ func (p *PBAC) findRole(ctx context.Context, name string, organisation Key) (*Ro
 // FindOrCreateRole returns the global role named name, creating it when there
 // is none.
 func FindOrCreateRole(ctx context.Context, name string) (Role, error) {
-	return From(ctx).findOrCreateRole(ctx, name, Key{})
+	return From(ctx).findOrCreateRole(ctx, name, Global())
 }
 
-// FindOrCreateOrganisationRole returns the role named name that belongs to
-// organisation, creating it when there is none. organisation is the
-// organisation's key, as [KeyOf] accepts it. While organisations are
-// disabled, it ignores organisation and works like [FindOrCreateRole].
-func FindOrCreateOrganisationRole(ctx context.Context, organisation any, name string) (Role, error) {
-	key, err := KeyOf(organisation)
-	if err != nil {
+// FindOrCreateRoleIn returns the role named name in place, creating it when
+// there is none. A role's name is unique within its place: a context and the
+// global roles can each have a role of the same name.
+func FindOrCreateRoleIn(ctx context.Context, place Place, name string) (Role, error) {
+	if err := place.valid(); err != nil {
 		return Role{}, err
 	}
 
-	return From(ctx).findOrCreateRole(ctx, name, key)
+	return From(ctx).findOrCreateRole(ctx, name, place)
 }
 
-func (p *PBAC) findOrCreateRole(ctx context.Context, name string, organisation Key) (Role, error) {
-	if !p.config.OrganisationEnabled {
-		organisation = Key{}
-	}
-	if role, err := p.findRole(ctx, name, organisation); err != nil || role != nil {
+func (p *PBAC) findOrCreateRole(ctx context.Context, name string, place Place) (Role, error) {
+	if role, err := p.findRole(ctx, name, place); err != nil || role != nil {
 		return deref(role), err
 	}
 
-	row := db.Values{"name": name}
-	if p.config.OrganisationEnabled {
-		row[p.config.Columns.OrganisationForeignKey] = organisation.bind()
+	created := Role{Name: name}
+	row := db.Values{"name": name, "context_type": nil, "context_id": nil}
+	if !place.global {
+		created.ContextType, created.ContextID = place.context.Type, place.context.Key.String()
+		row["context_type"], row["context_id"] = created.ContextType, created.ContextID
 	}
-	id, err := p.insert(ctx, p.config.Tables.Roles, row)
+	var err error
+	created.ID, err = p.insert(ctx, p.config.Tables.Roles, row)
 	ForgetCached(ctx)
 	if db.IsUniqueViolation(err) {
 		// Another request created it in the meantime.
-		role, err := p.findRole(ctx, name, organisation)
+		role, err := p.findRole(ctx, name, place)
 
 		return deref(role), err
 	}
 
-	return Role{ID: id, OrganisationID: organisation, Name: name}, err
+	return created, err
 }
 
-// RoleRef is a role, or a way to look one up: a [Role] itself, or [Named],
-// [Global] or [RoleKey].
+// RoleRef names a role within the place a call works in: a [Role] itself,
+// [Named] or [RoleKey]. A role of another place is not found, whichever way
+// it is named.
 type RoleRef interface {
-	resolve(ctx context.Context, p *PBAC) (Role, error)
+	roleRef() (name string, key Key)
 }
 
-func (r Role) resolve(context.Context, *PBAC) (Role, error) { return r, nil }
+func (r Role) roleRef() (string, Key) { return r.Name, r.ID }
 
 type named string
 
-// Named looks a role up by name in the active organisation.
-//
-// The lookup never falls back across scopes, so a forgotten organisation
-// can't silently pick a global role of the same name: while organisations are
-// enabled, it fails with a [*NoActiveOrganisationError] outside
-// [WithOrganisation]. [Global] finds a global role.
+// Named names a role by its name.
 func Named(name string) RoleRef { return named(name) }
 
-func (n named) resolve(ctx context.Context, p *PBAC) (Role, error) {
-	name := string(n)
-	var organisation Key
-	if p.config.OrganisationEnabled {
-		var ok bool
-		if organisation, ok = CurrentOrganisation(ctx); !ok {
-			return Role{}, &NoActiveOrganisationError{Name: name}
-		}
-	}
-
-	role, err := p.findRole(ctx, name, organisation)
-	if err == nil && role == nil {
-		err = p.notFound(name, organisation)
-	}
-
-	return deref(role), err
-}
-
-type global string
-
-// Global looks up the global role named name, whatever organisation is
-// active.
-func Global(name string) RoleRef { return global(name) }
-
-func (g global) resolve(ctx context.Context, p *PBAC) (Role, error) {
-	role, err := p.findRole(ctx, string(g), Key{})
-	if err == nil && role == nil {
-		err = p.notFound(string(g), Key{})
-	}
-
-	return deref(role), err
-}
+func (n named) roleRef() (string, Key) { return string(n), Key{} }
 
 type roleKey struct {
 	key Key
 }
 
-// RoleKey looks a role up by its key, as [KeyOf] accepts it, in any
-// organisation.
+// RoleKey names a role by its key, as [KeyOf] accepts it.
 func RoleKey(key any) RoleRef { return roleKey{key: mustKey(key)} }
 
-func (r roleKey) resolve(ctx context.Context, p *PBAC) (Role, error) {
-	roles, err := p.roles().WhereEq("id", r.key.bind()).Limit(1).Get[Role](ctx)
+func (r roleKey) roleRef() (string, Key) { return "", r.key }
+
+// resolve returns the role ref names in place. A [Role] and a [RoleKey] are
+// read again by their key, so a role of another place, or one that is gone,
+// is not found.
+func (p *PBAC) resolve(ctx context.Context, place Place, ref RoleRef) (Role, error) {
+	name, key := ref.roleRef()
+	query := p.roles().WhereEq("name", name)
+	if !key.IsZero() {
+		query = p.roles().WhereEq("id", key.bind())
+		if name == "" {
+			name = key.String()
+		}
+	}
+
+	roles, err := inPlace(query, place, "").Limit(1).Get[Role](ctx)
 	if err != nil {
 		return Role{}, err
 	}
 	if len(roles) == 0 {
-		return Role{}, &RoleNotFoundError{Name: r.key.String()}
+		return Role{}, &RoleNotFoundError{Name: name, Scope: place.String()}
 	}
 
 	return roles[0], nil
 }
 
-func (p *PBAC) notFound(name string, organisation Key) error {
-	err := &RoleNotFoundError{Name: name}
-	if p.config.OrganisationEnabled {
-		err.Scope = "global"
-		if !organisation.IsZero() {
-			err.Scope = organisation.String()
-		}
+// FindRole returns the role ref names in the one active context. With no
+// active context or several it returns a [*PlaceRequiredError]; [FindRoleIn]
+// names the place.
+func FindRole(ctx context.Context, ref RoleRef) (Role, error) {
+	place, err := activePlace(ctx)
+	if err != nil {
+		return Role{}, err
 	}
 
-	return err
+	return From(ctx).resolve(ctx, place, ref)
 }
 
-// FindRole returns the role ref names.
-func FindRole(ctx context.Context, ref RoleRef) (Role, error) {
-	return ref.resolve(ctx, From(ctx))
+// FindRoleIn returns the role ref names in place.
+func FindRoleIn(ctx context.Context, place Place, ref RoleRef) (Role, error) {
+	if err := place.valid(); err != nil {
+		return Role{}, err
+	}
+
+	return From(ctx).resolve(ctx, place, ref)
 }
 
 // isLookupFailure reports whether err only says that a role doesn't exist in
-// the scope it was looked up in.
+// the place it was looked up in, or that the call named no place.
 func isLookupFailure(err error) bool {
 	var notFound *RoleNotFoundError
-	var noOrganisation *NoActiveOrganisationError
+	var noPlace *PlaceRequiredError
 
-	return errors.As(err, &notFound) || errors.As(err, &noOrganisation)
+	return errors.As(err, &notFound) || errors.As(err, &noPlace)
 }
 
 // grant is the grant table's row for permission, for every model or only for

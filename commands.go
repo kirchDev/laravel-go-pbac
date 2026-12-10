@@ -9,17 +9,19 @@ import (
 )
 
 // roleCommand is what pbac:role:assign and pbac:role:revoke share: the
-// arguments, the scope flags and the output.
+// arguments, the flags that name the place and the output.
 type roleCommand struct {
-	pbac         *PBAC
-	global       bool
-	organisation string
-	morph        string
+	pbac        *PBAC
+	global      bool
+	contextType string
+	contextID   string
+	morph       string
 }
 
 func (c *roleCommand) Flags(flags *flag.FlagSet) {
-	flags.BoolVar(&c.global, "global", false, "Target the global role")
-	flags.StringVar(&c.organisation, "organisation", "", "Target the role bound to this `organisation`")
+	flags.BoolVar(&c.global, "global", false, "Use the global role")
+	flags.StringVar(&c.contextType, "context-type", "", "Morph `type` of the context the role belongs to")
+	flags.StringVar(&c.contextID, "context-id", "", "`key` of the context the role belongs to")
 	flags.StringVar(&c.morph, "type", "", "Morph `type` of the model that holds the role (defaults to PBAC_DEFAULT_MORPH)")
 }
 
@@ -39,7 +41,7 @@ func (*assignRole) Name() string        { return "pbac:role:assign" }
 func (*assignRole) Description() string { return "Assign a role to a model" }
 
 func (c *assignRole) Run(ctx context.Context, out *console.Console) error {
-	return c.change(ctx, out, c.pbac.assign)
+	return c.change(ctx, out, (*PBAC).assign)
 }
 
 // revokeRole is pbac:role:revoke, which takes a role away from a model.
@@ -51,18 +53,18 @@ func (*revokeRole) Name() string        { return "pbac:role:revoke" }
 func (*revokeRole) Description() string { return "Revoke a role from a model" }
 
 func (c *revokeRole) Run(ctx context.Context, out *console.Console) error {
-	return c.change(ctx, out, c.pbac.remove)
+	return c.change(ctx, out, (*PBAC).remove)
 }
 
 func (c *roleCommand) change(
 	ctx context.Context,
 	out *console.Console,
-	apply func(ctx context.Context, actor Target, roles []RoleRef) error,
+	apply func(p *PBAC, ctx context.Context, place Place, actor Target, keys []Key) error,
 ) error {
 	cfg := c.pbac.config
 	identifier, name := out.Args[0], out.Args[1]
 
-	ref, ctx, err := c.scope(ctx, name)
+	place, err := c.place()
 	if err != nil {
 		return err
 	}
@@ -73,34 +75,25 @@ func (c *roleCommand) change(
 	}
 	actor := Target{Type: morph, Key: parseKey(identifier, cfg.Keys.ModelMorph)}
 
-	if err := apply(ctx, actor, []RoleRef{ref}); err != nil {
+	if err := changeRoles(ctx, &place, actor, []RoleRef{Named(name)}, apply); err != nil {
 		return err
 	}
 
 	return c.render(ctx, out, actor)
 }
 
-// scope returns the role reference the flags name, and the context to
-// resolve it in. A scope is never inferred: a forgotten flag must not
-// silently grant a global role.
-func (c *roleCommand) scope(ctx context.Context, name string) (RoleRef, context.Context, error) {
-	enabled := c.pbac.config.OrganisationEnabled
-	switch {
-	case !enabled && (c.global || c.organisation != ""):
-		return nil, ctx, &InvalidScopeError{Reason: "Organisations are disabled (PBAC_ORGANISATION_ENABLED), so -global and -organisation do not apply. Drop the flag."}
-	case !enabled:
-		return Named(name), ctx, nil
-	case c.global && c.organisation != "":
-		return nil, ctx, &InvalidScopeError{Reason: "Pass either -global or -organisation=<id>, not both."}
-	case c.global:
-		return Global(name), ctx, nil
-	case c.organisation == "":
-		return nil, ctx, &InvalidScopeError{Reason: "A scope is required: pass -global for a global role, or -organisation=<id> for an organisation-bound one."}
-	default:
-		organisation := parseKey(c.organisation, c.pbac.config.Keys.Organisation)
-
-		return Named(name), WithOrganisation(ctx, organisation), nil
+// place returns the place the flags name. It is never inferred: a forgotten
+// flag must not silently use a global role.
+func (c *roleCommand) place() (Place, error) {
+	context := c.contextType != "" && c.contextID != ""
+	if c.global == context || !context && (c.contextType != "" || c.contextID != "") {
+		return Place{}, &InvalidScopeError{Reason: "Pass --global or both --context-type and --context-id."}
 	}
+	if c.global {
+		return Global(), nil
+	}
+
+	return In(&Target{Type: c.contextType, Key: TextKey(c.contextID)}), nil
 }
 
 // render prints the model's roles as they stand after the change, the
@@ -116,23 +109,9 @@ func (c *roleCommand) render(ctx context.Context, out *console.Console, actor Ta
 		return nil
 	}
 
-	if !c.pbac.config.OrganisationEnabled {
-		rows := make([][]string, len(roles))
-		for i, role := range roles {
-			rows[i] = []string{role.Name}
-		}
-		out.Table([]string{"Role"}, rows)
-
-		return nil
-	}
-
 	rows := make([][]string, len(roles))
 	for i, role := range roles {
-		scope := "global"
-		if !role.OrganisationID.IsZero() {
-			scope = role.OrganisationID.String()
-		}
-		rows[i] = []string{role.Name, scope}
+		rows[i] = []string{role.Name, role.Place().String()}
 	}
 	out.Table([]string{"Role", "Scope"}, rows)
 

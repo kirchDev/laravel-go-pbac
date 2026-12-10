@@ -1,13 +1,12 @@
 // Package pbac is policy-based access control for Laravel for Go
-// applications, with roles, permissions, organisation-scoped authorization
-// and decision traces.
+// applications, with roles, permissions, roles that belong to a context such
+// as a team, and decision traces.
 //
 // Install it in bootstrap/app.go:
 //
 //	Packages: []laravel.Package{pbac.New()},
 //
-// The schema matches the PHP package kirchdev/laravel-pbac, so a Go and a PHP
-// application can share one database.
+// The tables are the ones the PHP package kirchdev/laravel-pbac creates.
 package pbac
 
 import (

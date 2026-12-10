@@ -8,28 +8,72 @@ import (
 )
 
 // Target is a model as PBAC stores it: its morph type and its key. It
-// identifies both the model that holds roles, such as a user, and the model a
-// grant is limited to, such as one post.
+// identifies the model that holds roles, such as a user, the model a grant is
+// limited to, such as one post, and a context.
 type Target struct {
 	// Type is the morph type, such as user. A model's morph type is its type
 	// name in snake case, unless the model has a MorphName method.
 	Type string
 	// Key is the model's primary key.
 	Key Key
+
+	// declared is the contexts the record names, and nil for a record that
+	// names none.
+	declared *declaration
 }
 
-// TargetOf identifies m by its morph type and its ID field. It panics when T
-// isn't a model, because that is a bug in the calling code.
+// declaration is the contexts a record belongs to. It is resolved when the
+// target is built, so a check only reads it.
+type declaration struct {
+	contexts []Target
+	err      error
+}
+
+// HasContexts is a model that names the contexts it belongs to, such as a
+// project that belongs to its team:
+//
+//	func (p Project) PBACContexts() []any { return []any{&Team{ID: p.TeamID}} }
+//
+// When such a record is the target of a check, a role of a context counts
+// only if that context is active and named by the record; global roles always
+// count. A record that names no contexts, an empty list, lets only global
+// roles count. A model without the method is not limited this way.
+type HasContexts interface {
+	PBACContexts() []any
+}
+
+// TargetOf identifies m by its morph type and its ID field, with the contexts
+// it names when it is a [HasContexts]. It panics when T isn't a model,
+// because that is a bug in the calling code.
 func TargetOf[T any](m *T) Target {
 	field, err := model.KeyField(reflect.TypeFor[T]())
 	if err != nil {
 		panic(fmt.Sprintf("pbac: %v", err))
 	}
 
-	return Target{
+	target := Target{
 		Type: model.MorphName[T](),
 		Key:  mustKey(reflect.ValueOf(m).Elem().FieldByIndex(field.Index).Interface()),
 	}
+	if record, ok := any(m).(HasContexts); ok {
+		target = target.Within(record.PBACContexts()...)
+	}
+
+	return target
+}
+
+// Within returns the target as a record that belongs to contexts, each a
+// model or a *Target, for a target built by hand. Called without contexts, it
+// is a record that belongs to none, for which only global roles count; a
+// target it was never called on is not limited by contexts at all.
+//
+// A context that can't be used makes every check on the record return a
+// [*InvalidContextError] instead of a decision.
+func (t Target) Within(contexts ...any) Target {
+	set, err := contextSet(contexts)
+	t.declared = &declaration{contexts: set, err: err}
+
+	return t
 }
 
 // String returns the target as type:key, such as user:1.

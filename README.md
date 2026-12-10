@@ -2,7 +2,7 @@
 
 # 🛡️ laravel-go-pbac
 
-**Policy-based access control for [Laravel for Go](https://laravel.com/go/docs) — roles, permissions, multi-tenant scoping and decision tracing, on the same schema as [laravel-pbac](https://github.com/kirchDev/laravel-pbac).**
+**Policy-based access control for [Laravel for Go](https://laravel.com/go/docs) — roles, permissions, roles of a team, project or tenant, and decision tracing, on the same schema as [laravel-pbac](https://github.com/kirchDev/laravel-pbac).**
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/kirchDev/laravel-go-pbac.svg)](https://pkg.go.dev/github.com/kirchDev/laravel-go-pbac)
 [![Release](https://img.shields.io/github/v/release/kirchDev/laravel-go-pbac?style=flat-square&color=4f46e5)](https://github.com/kirchDev/laravel-go-pbac/releases)
@@ -17,10 +17,11 @@
 ---
 
 ```go
-pbac.Allows(pbac.WithOrganisation(ctx, org.ID), &user, "members.invite") // ✅ true, nil
+inTeam, err := pbac.WithContexts(ctx, &team)
+pbac.Allows(inTeam, &user, "members.invite") // ✅ true, nil
 ```
 
-That's it. Tenant-aware authorization in one call, answered from a per-request cache, with a trace of why.
+That's it. Authorization inside a team, a project or a tenant in one call, answered from a per-request cache, with a trace of why.
 
 ## 📦 Installation
 
@@ -56,7 +57,7 @@ Any model can hold roles — the package reads its morph type and primary key, n
 ```go
 editor, err := pbac.FindOrCreateRole(ctx, "editor")
 err = editor.GivePermissionTo(ctx, "posts.update")
-err = pbac.AssignRole(ctx, &user, editor)
+err = pbac.AssignRoleIn(ctx, pbac.Global(), &user, editor)
 
 pbac.Allows(ctx, &user, "posts.update")                       // ✅ true — every post
 pbac.Allows(ctx, &user, "posts.update", pbac.TargetOf(&post)) // ✅ true
@@ -68,7 +69,7 @@ A grant can also target a single model: `role.GivePermissionTo(ctx, "posts.delet
 ## ✨ Features
 
 - **🎭 Roles & permissions** — grants for every model or for one target model, integer / UUID / ULID keys.
-- **🏢 Organisation/tenant scoping** — carried by the `context.Context`, so a scope ends with the context it lives in and never leaks into another request.
+- **🏢 Contexts** — a role is global or belongs to one team, project, tenant or other model. The active ones are carried by the `context.Context`, so they end with it and never leak into another request.
 - **🚪 Policy integration** — `pbac.Ability` and `pbac.AbilityOr` return an `auth.Ability`, ready for your `policies` package.
 - **⚡ Per-request cache** — repeated checks in one request or job are free; every write through the package forgets it.
 - **🔍 Decision trace** — the steps behind every decision, redacted in production; optional structured logging through `log/slog`.
@@ -93,27 +94,37 @@ if err := auth.Authorize(r, policies.UpdatePost(r, &post)); err != nil {
 
 `pbac.Inspect` returns `nil` for an ability no permission row names, so your own rule keeps deciding until you create one. `PBAC_MANAGE_EXISTING_PERMISSIONS_ONLY=false` denies those instead, and `PBAC_FALLBACK_TO_POLICIES=false` ignores the fallback. The [guide](docs/1.guides/1.authorize-in-policies.md) covers rolling it out.
 
-## 🏢 Multi-tenant authorization
+## 🏢 Roles of a team, a project or a tenant
 
-Enable organisation scoping (`PBAC_ORGANISATION_ENABLED=true`), then scope the checks:
+A role is either global or belongs to exactly one **context**: any model, such as a team, a project or a tenant. A check counts the actor's global roles and its roles in the contexts that are active:
 
 ```go
-admin, _ := pbac.FindOrCreateOrganisationRole(ctx, org.ID, "admin") // organisation-bound
-support, _ := pbac.FindOrCreateRole(ctx, "support")                 // global
+support, _ := pbac.FindOrCreateRole(ctx, "support")               // global
+admin, _ := pbac.FindOrCreateRoleIn(ctx, pbac.In(&team), "admin") // a role of this team
+err := pbac.AssignRoleIn(ctx, pbac.In(&team), &user, admin)
 
-inOrg := pbac.WithOrganisation(ctx, org.ID)
-pbac.Allows(inOrg, &user, "members.invite")                          // org roles + global roles
-pbac.Allows(pbac.WithoutOrganisation(ctx), &user, "admin.impersonate") // global roles only
+inTeam, err := pbac.WithContexts(ctx, &team)
+pbac.Allows(inTeam, &user, "members.invite") // the team's roles + global roles
+pbac.Allows(ctx, &user, "admin.impersonate") // global roles only
 ```
 
-The organisation is part of the cache key, so a decision made in one organisation is never reused in another. To take the organisation from the request instead of passing it around, set `Config.ResolveOrganisation`, for example to read the tenant your middleware stored in the context.
+`WithContexts` takes one or more contexts — `pbac.WithContexts(ctx, &team, &project)` — and replaces the ones that were active. Their order doesn't matter, and the same context given twice counts once. The set of active contexts is part of the cache key, so a decision made in one team is never reused in another.
 
-`pbac.SyncRoles(inOrg, &user, admin)` replaces the user's roles in the active organisation. Global roles and roles in other organisations keep their existing assignments, even when passed explicitly. Calling `pbac.SyncRoles(inOrg, &user)` clears just that organisation's roles. With organisations disabled or no organisation active, a sync replaces all of the user's roles.
+A record can name the contexts it belongs to. Then only the active contexts it names count for a check against it, so a role of one team grants nothing on another team's record:
+
+```go
+func (p Post) PBACContexts() []any { return []any{&pbac.Target{Type: "team", Key: pbac.IntKey(p.TeamID)}} }
+
+pbac.Allows(inTeam, &user, "posts.update", pbac.TargetOf(&post))               // the record's own declaration
+pbac.Allows(inTeam, &user, "posts.update", pbac.TargetOf(&post).Within(&team)) // named for this check
+```
 
 <details>
-<summary>Resolving roles by name never crosses scopes</summary>
+<summary>Assigning, removing and syncing work in exactly one place</summary>
 
-`pbac.Named("owner")` looks in the active organisation only and fails with a `*NoActiveOrganisationError` outside `WithOrganisation` while organisations are enabled — a forgotten scope must not silently pick a global role of the same name. `pbac.Global("superadmin")` finds a global role explicitly, and `pbac.RoleKey(id)` finds one by its primary key.
+`AssignRole`, `RemoveRole`, `SyncRoles`, `HasRole` and `FindRole` work in the one active context. With no active context, or several, a change returns a `*PlaceRequiredError` before anything is written and `HasRole` reports `false` — nothing falls back to the global roles. `AssignRoleIn`, `RemoveRoleIn`, `SyncRolesIn`, `HasRoleIn` and `FindRoleIn` name the place instead: `pbac.Global()` or `pbac.In(&team)`.
+
+A role is looked up in that place only, whether you pass the `Role`, `pbac.Named("owner")` or `pbac.RoleKey(id)`: a role of another place is not found, and the model's roles stay as they were. `pbac.SyncRolesIn(ctx, pbac.In(&team), &user, admin)` replaces the user's roles of that team and leaves the global roles and the roles of other contexts alone; without roles it clears just that team's.
 
 </details>
 
@@ -125,8 +136,8 @@ Bootstrapping the first administrator is a data operation, not a migration:
 # Grant a global role to the user with key 1
 laravel pbac:role:assign --global 1 superadmin
 
-# Grant an organisation-bound role to a model of another morph type
-laravel pbac:role:assign --organisation=42 --type=member 0190c3e2-… owner
+# Grant a role of team 42 to a model of another morph type
+laravel pbac:role:assign --context-type=team --context-id=42 --type=member 0190c3e2-… owner
 
 # Take it away again
 laravel pbac:role:revoke --global 1 superadmin
@@ -135,16 +146,17 @@ laravel pbac:role:revoke --global 1 superadmin
 <details>
 <summary>All command options</summary>
 
-| Option           | What it does                                                                                     |
-| :--------------- | :----------------------------------------------------------------------------------------------- |
-| `--global`       | Target the global role. Required while organisations are enabled and the role isn't bound to one. |
-| `--organisation` | Target the role bound to this organisation. Mutually exclusive with `--global`.                   |
-| `--type`         | Morph type of the model that holds the role. Defaults to `PBAC_DEFAULT_MORPH` (`user`).            |
+| Option           | What it does                                                                            |
+| :--------------- | :-------------------------------------------------------------------------------------- |
+| `--global`       | Use the global role.                                                                    |
+| `--context-type` | Morph type of the context the role belongs to. Needs `--context-id`.                    |
+| `--context-id`   | Key of that context. Needs `--context-type`.                                            |
+| `--type`         | Morph type of the model that holds the role. Defaults to `PBAC_DEFAULT_MORPH` (`user`). |
 
 </details>
 
 > [!IMPORTANT]
-> **Scope is never inferred.** While organisations are enabled, exactly one of `--global` / `--organisation=` is required. With them off, neither flag applies.
+> **The place is never inferred.** Pass `--global`, or both `--context-type` and `--context-id` — never both kinds, never neither.
 
 Both commands print the model's resulting roles, which is the verification a bootstrap call needs. Moving over from spatie/laravel-permission? `PBAC_ENABLE_SPATIE_MIGRATION_COMMAND=true` registers `pbac:migrate-from-spatie` — see the [guide](docs/1.guides/3.migrate-from-spatie-laravel-permission.md).
 
@@ -156,11 +168,11 @@ Every decision carries its reason code and the steps that led to it:
 decision, err := pbac.Inspect(ctx, &user, "posts.update")
 
 decision.Reason()              // "pbac.role_permission_allowed" | "pbac.no_matching_role_permission" | …
-decision.Trace().Formatted()   // "role_permission_query(allowed=true, targeted=false) → role_permission_allowed"
+decision.Trace().Formatted()   // "role_permission_grant(role_id=1, role=editor, …) → role_permission_query(…) → role_permission_allowed"
 pbac.LastDecision(ctx)         // the latest decision of this request
 ```
 
-Production redacts the trace context unless `APP_DEBUG` is on (step names stay). `PBAC_TRACE_REDACT=true|false` forces it either way, and `pbac.WithUnredactedTrace(ctx)` lifts it for one debugging scope.
+An allowed decision names the role that granted it and the context that role belongs to. Production redacts the trace context unless `APP_DEBUG` is on (step names stay). `PBAC_TRACE_REDACT=true|false` forces it either way, and `pbac.WithUnredactedTrace(ctx)` lifts it for one debugging scope.
 
 <details>
 <summary>Structured logging of decisions</summary>
@@ -171,15 +183,15 @@ Production redacts the trace context unless `APP_DEBUG` is on (step names stay).
 
 ## ⚡ The per-request cache
 
-Each request, job and command gets its own cache for decisions and permission lookups — nothing to install. Every write through the package — roles, permissions, grants, assignments — forgets it. A write that bypasses the package calls `pbac.ForgetCached(ctx)`.
+Each request, job and command gets its own cache for decisions and permission lookups — nothing to install. Every write through the package — roles, permissions, grants, assignments — forgets it. A write that bypasses the package calls `pbac.ForgetCached(ctx)`. Inside a database transaction nothing is remembered and nothing is answered from memory, so a check never outlives a rollback.
 
 ## 🔁 Sharing a database with laravel-pbac
 
-The migrations carry the same names, tables, columns and indexes as [laravel-pbac](https://github.com/kirchDev/laravel-pbac)'s for the same settings, so either application can migrate first. The one thing to align is the morph type: Laravel for Go stores `user`, Laravel stores `App\Models\User` unless a morph map says otherwise. The [guide](docs/1.guides/2.share-a-database-with-laravel-pbac.md) walks through it.
+The migrations carry the same names, tables, columns and indexes as [laravel-pbac](https://github.com/kirchDev/laravel-pbac)'s for the same settings, so either application can migrate first. The one thing to align is the morph type: Laravel for Go stores `user`, Laravel stores `App\Models\User` unless a morph map says otherwise. The [guide](docs/1.guides/2.share-a-database-with-laravel-pbac.md) walks through it and names the versions that fit together.
 
 ## 🚨 Errors and startup checks
 
-The package's errors carry an HTTP status (`StatusCode()`): a role or permission that isn't found answers **404**, a role looked up by name outside `WithOrganisation` while organisations are enabled answers **500** — that one is a bug in the calling code. Map either differently in your application's `Errors`.
+The package's errors carry an HTTP status (`StatusCode()`): a role or permission that isn't found answers **404**; a role change without exactly one place (`*PlaceRequiredError`) and a context that can't be used (`*InvalidContextError`) answer **500** — those are bugs in the calling code. Map either differently in your application's `Errors`.
 
 `Register` checks the table and column names, key types and logging settings when the application starts, so a setting the migrations or queries couldn't use stops the deploy instead of failing the first request.
 
@@ -191,13 +203,12 @@ The package's errors carry an HTTP status (`StatusCode()`): a role or permission
 | A permission                   | All `role_has_permissions` rows referencing it.                             |
 | A host model (e.g. a user) row | **Not** automatic. `model_has_roles` rows on the morph side are orphaned.   |
 
-The host-model side is polymorphic (`model_type` + `model_id`), so no foreign key enforces it. Remove all of a model's roles with `pbac.SyncRoles(pbac.WithoutOrganisation(ctx), &user)` when you delete it, or prune them periodically.
+The host-model side is polymorphic (`model_type` + `model_id`), so no foreign key enforces it. When you delete a model, clear its roles place by place — `pbac.Roles(ctx, &user)` lists them with their `Place()`, and `pbac.SyncRolesIn(ctx, place, &user)` clears one — or prune them periodically.
 
 ## ⚙️ Configuration
 
 | Setting                          | Env                                     | What it controls                                                     |
 | :------------------------------- | :-------------------------------------- | :------------------------------------------------------------------- |
-| `OrganisationEnabled`            | `PBAC_ORGANISATION_ENABLED`             | Organisation-bound roles. Default `false`.                           |
 | `ManageExistingPermissionsOnly`  | `PBAC_MANAGE_EXISTING_PERMISSIONS_ONLY` | Leave abilities without a permission row undecided. Default `true`.  |
 | `FallbackToPolicies`             | `PBAC_FALLBACK_TO_POLICIES`             | Let `AbilityOr` fall back for unmanaged abilities. Default `true`.   |
 | `RedactTraces`                   | `PBAC_TRACE_REDACT`                     | Force trace redaction on or off. Default: redact in production.      |
@@ -205,9 +216,9 @@ The host-model side is polymorphic (`model_type` + `model_id`), so no foreign ke
 | `LogLevel`                       | `PBAC_TRACE_LOG_LEVEL`                  | Level of the decision records. Default `info`.                       |
 | `DefaultMorph`                   | `PBAC_DEFAULT_MORPH`                    | Morph type the console commands assume. Default `user`.              |
 | `SpatieMigrationCommand`         | `PBAC_ENABLE_SPATIE_MIGRATION_COMMAND`  | Register `pbac:migrate-from-spatie`. Default `false`.                |
-| `ResolveOrganisation`            | —                                       | The organisation of a context without `WithOrganisation`.            |
 | `Tables.*` / `Columns.*`         | —                                       | Table and column names. Set **before** migrating.                    |
 | `Keys.*`                         | —                                       | `KeyID` / `KeyUUID` / `KeyULID` per key kind. Set **before** migrating. |
+| `Upgrade.*`                      | —                                       | What the migrations need to convert roles of organisations: the morph type they become roles of, and the old column's name. |
 
 Change any of them in code; the functions run after the environment is read:
 
@@ -222,7 +233,7 @@ pbac.New(func(cfg *pbac.Config) {
 <summary>What differs from laravel-pbac</summary>
 
 - **No gate hook.** Laravel for Go checks abilities through policy functions, so there is no `gate.enabled` / `before_hook_enabled`; policies call `pbac.Ability` or `pbac.AbilityOr`. `fallback_to_laravel_gates` is `FallbackToPolicies`.
-- **The organisation lives in the context.** `WithOrganisation` returns a new context instead of setting state on a resolver, so there is nothing to reset between requests and no Octane listener.
+- **The active contexts live in the `context.Context`.** `WithContexts` returns a new context instead of setting state on a resolver, so there is nothing to reset between requests and no Octane listener.
 - **Migrations are registered, not published.** They run with the application's own; the names stay the shared ones.
 - **Console flags.** The commands take the model's key and `--type=<morph>` instead of `--model` / `--column`, and don't look the model up first.
 - **Logging** goes to the default `slog` logger instead of a log channel, and the cache is per unit of work only (no `cache.*` store settings).
