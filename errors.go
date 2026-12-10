@@ -77,6 +77,16 @@ func (e *InvalidScopeError) Error() string { return e.Reason }
 // StatusCode is 422.
 func (*InvalidScopeError) StatusCode() int { return http.StatusUnprocessableEntity }
 
+// InvalidRoleLimitError is an empty limit or a limit on a global role.
+type InvalidRoleLimitError struct {
+	Reason string
+}
+
+func (e *InvalidRoleLimitError) Error() string { return "pbac: " + e.Reason }
+
+// StatusCode is 422.
+func (*InvalidRoleLimitError) StatusCode() int { return http.StatusUnprocessableEntity }
+
 // ConfigError is a setting in [Config] that can't be used. [PBAC.Register]
 // returns it, so the application refuses to start.
 type ConfigError struct {

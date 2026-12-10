@@ -71,7 +71,7 @@ A grant can also target a single model: `role.GivePermissionTo(ctx, "posts.delet
 - **🎭 Roles & permissions** — grants for every model or for one target model, integer / UUID / ULID keys.
 - **🏢 Contexts** — a role is global or belongs to one team, project, tenant or other model. The active ones are carried by the `context.Context`, so they end with it and never leak into another request.
 - **🚪 Policy integration** — `pbac.Ability` and `pbac.AbilityOr` return an `auth.Ability`, ready for your `policies` package.
-- **⚡ Per-request cache** — repeated checks in one request or job are free; every write through the package forgets it.
+- **⚡ Per-request cache** — repeated checks of direct roles reuse decisions within a request or job. Writes through the package clear the cache.
 - **🔍 Decision trace** — the steps behind every decision, redacted in production; optional structured logging through `log/slog`.
 - **🧰 Configurable schema** — table names, column names and key types, read when the migrations run.
 - **🔁 Shared database with laravel-pbac** — same tables, same migration names: a PHP and a Go application can authorize against one database.
@@ -128,6 +128,24 @@ A role is looked up in that place only, whether you pass the `Role`, `pbac.Named
 
 </details>
 
+### Inheriting roles through a team
+
+When a team holds a role in a project, anyone directly assigned a role of the team can inherit it. Register the team model in `laravel.Options.Morphs` so PBAC can check that the team's row exists and its `deleted_at` column, if present, is null.
+
+```go
+lead, err := pbac.FindOrCreateRoleIn(ctx, pbac.In(&team), "lead")
+editor, err := pbac.FindOrCreateRoleIn(ctx, pbac.In(&project), "editor")
+err = pbac.AssignRoleIn(ctx, pbac.In(&team), &user, lead)
+err = pbac.AssignRoleIn(ctx, pbac.In(&project), &team, pbac.OnlyForRole(editor, lead))
+
+inProject, err := pbac.WithContexts(ctx, &project)
+pbac.HasRole(inProject, &user, editor) // true
+```
+
+In this example the project alone is active. Only leads inherit the editor role, which the team holds directly. Global roles stay with their holders, and inheritance follows a single direct membership. `HasRole`, `PermissionNames` and authorization include inherited roles. `Roles` and the console commands list the holder's direct roles.
+
+An unrestricted assignment and several assignments with different limits can coexist. Pass `OnlyForRole` to revoke one restricted assignment. Revoking the role by itself removes every assignment for that role. Sync replaces all assignments in the selected place, including the restricted ones.
+
 ## 🧰 Console commands
 
 Bootstrapping the first administrator is a data operation, not a migration:
@@ -141,17 +159,21 @@ laravel pbac:role:assign --context-type=team --context-id=42 --type=member 0190c
 
 # Take it away again
 laravel pbac:role:revoke --global 1 superadmin
+
+# Assign the editor role of project 42 to team 7, with inheritance for its leads
+laravel pbac:role:assign --context-type=project --context-id=42 --type=team --only-for-role=lead 7 editor
 ```
 
 <details>
 <summary>All command options</summary>
 
-| Option           | What it does                                                                            |
-| :--------------- | :-------------------------------------------------------------------------------------- |
-| `--global`       | Use the global role.                                                                    |
-| `--context-type` | Morph type of the context the role belongs to. Needs `--context-id`.                    |
-| `--context-id`   | Key of that context. Needs `--context-type`.                                            |
-| `--type`         | Morph type of the model that holds the role. Defaults to `PBAC_DEFAULT_MORPH` (`user`). |
+| Option            | What it does                                                                           |
+| :---------------- | :------------------------------------------------------------------------------------- |
+| `--global`        | Use the global role.                                                                   |
+| `--context-type`  | Morph type of the context the role belongs to. Needs `--context-id`.                    |
+| `--context-id`    | Key of that context. Needs `--context-type`.                                            |
+| `--type`          | Morph type of the model that holds the role. Defaults to `PBAC_DEFAULT_MORPH` (`user`). |
+| `--only-for-role` | Name of a role in the holder's own context that limits who can inherit the assignment. |
 
 </details>
 
@@ -172,7 +194,7 @@ decision.Trace().Formatted()   // "role_permission_grant(role_id=1, role=editor,
 pbac.LastDecision(ctx)         // the latest decision of this request
 ```
 
-An allowed decision names the role that granted it and the context that role belongs to. Production redacts the trace context unless `APP_DEBUG` is on (step names stay). `PBAC_TRACE_REDACT=true|false` forces it either way, and `pbac.WithUnredactedTrace(ctx)` lifts it for one debugging scope.
+An allowed decision names the granting role, its context and the morph type and key of the holder it came through. Production redacts the trace context unless `APP_DEBUG` is on (step names stay). `PBAC_TRACE_REDACT=true|false` forces it either way, and `pbac.WithUnredactedTrace(ctx)` lifts it for one debugging scope.
 
 <details>
 <summary>Structured logging of decisions</summary>
@@ -183,7 +205,7 @@ An allowed decision names the role that granted it and the context that role bel
 
 ## ⚡ The per-request cache
 
-Each request, job and command gets its own cache for decisions and permission lookups — nothing to install. Every write through the package — roles, permissions, grants, assignments — forgets it. A write that bypasses the package calls `pbac.ForgetCached(ctx)`. Inside a database transaction nothing is remembered and nothing is answered from memory, so a check never outlives a rollback.
+Each request, job and command gets its own cache for decisions and permission lookups — nothing to install. Every write through the package — roles, permissions, grants, assignments — forgets it. A write that bypasses the package calls `pbac.ForgetCached(ctx)`. When an inherited assignment matches a check, PBAC checks the holder on each call so deletion and restoration take effect within the same request. Inside a database transaction nothing is remembered and nothing is answered from memory, so a check never outlives a rollback.
 
 ## 🔁 Sharing a database with laravel-pbac
 
@@ -199,7 +221,7 @@ The package's errors carry an HTTP status (`StatusCode()`): a role or permission
 
 | When you delete…               | These rows go away automatically                                            |
 | :----------------------------- | :-------------------------------------------------------------------------- |
-| A role                         | All `role_has_permissions` rows for that role + all `model_has_roles` rows. |
+| A role                         | Its grants, its assignments and any assignments limited to the role.       |
 | A permission                   | All `role_has_permissions` rows referencing it.                             |
 | A host model (e.g. a user) row | **Not** automatic. `model_has_roles` rows on the morph side are orphaned.   |
 

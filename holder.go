@@ -40,7 +40,8 @@ func AssignRoleIn[T any](ctx context.Context, place Place, m *T, roles ...RoleRe
 	return changeRoles(ctx, &place, actorOf(m), roles, (*PBAC).assign)
 }
 
-// RemoveRole takes the roles of the one active context away from m.
+// RemoveRole takes the roles of the one active context away from m. A role
+// wrapped in [OnlyForRole] removes just the assignment with that limit.
 func RemoveRole[T any](ctx context.Context, m *T, roles ...RoleRef) error {
 	return changeRoles(ctx, nil, actorOf(m), roles, (*PBAC).remove)
 }
@@ -63,9 +64,9 @@ func SyncRolesIn[T any](ctx context.Context, place Place, m *T, roles ...RoleRef
 	return changeRoles(ctx, &place, actorOf(m), roles, (*PBAC).sync)
 }
 
-// HasRole reports whether m has role in the one active context. A role that
-// can't be found there is one m doesn't have, and so is any role while no
-// context or several are active.
+// HasRole reports whether m holds or inherits role in the one active
+// context. It reports false when the role can't be found in that context,
+// or when no context or several are active.
 func HasRole[T any](ctx context.Context, m *T, role RoleRef) (bool, error) {
 	place, err := activePlace(ctx)
 	if err != nil {
@@ -84,13 +85,13 @@ func HasRoleIn[T any](ctx context.Context, place Place, m *T, role RoleRef) (boo
 	return From(ctx).hasRole(ctx, place, actorOf(m), role)
 }
 
-// Roles returns every role assigned to m, in any place, ordered by name.
+// Roles returns every role assigned directly to m, in any place, ordered by name.
 func Roles[T any](ctx context.Context, m *T) ([]Role, error) {
 	return From(ctx).roleList(ctx, actorOf(m))
 }
 
-// PermissionNames returns the names of the permissions that m's global roles
-// and its roles of the active contexts grant for every model, sorted.
+// PermissionNames returns sorted, distinct names of untargeted permissions
+// from m's global roles and its direct and inherited roles of active contexts.
 func PermissionNames[T any](ctx context.Context, m *T) ([]string, error) {
 	return From(ctx).untargetedPermissionNames(ctx, actorOf(m))
 }
@@ -104,7 +105,12 @@ func (p *PBAC) hasRole(ctx context.Context, place Place, actor Target, ref RoleR
 		return false, err
 	}
 
-	return p.assignment(actor).WhereEq(p.config.Columns.RolePivotKey, role.ID.bind()).Exists(ctx)
+	if place.global {
+		return p.assignment(actor).WhereEq(p.config.Columns.RolePivotKey, role.ID.bind()).Exists(ctx)
+	}
+	assignments, _, err := liveAssignments(ctx, p.effectiveRoles(actor, []Target{place.context}).WhereEq("roles.id", role.ID.bind()))
+
+	return len(assignments) > 0, err
 }
 
 // changeRoles runs one change of actor's roles in one place: the named one,
@@ -119,7 +125,7 @@ func changeRoles(
 	named *Place,
 	actor Target,
 	roles []RoleRef,
-	apply func(p *PBAC, ctx context.Context, place Place, actor Target, keys []Key) error,
+	apply func(p *PBAC, ctx context.Context, place Place, actor Target, keys []assignmentKey) error,
 ) error {
 	place, err := activePlace(ctx)
 	if named != nil {
@@ -136,7 +142,7 @@ func changeRoles(
 		if err := p.lockHolder(ctx, actor); err != nil {
 			return err
 		}
-		keys, err := p.resolveKeys(ctx, place, roles)
+		keys, err := p.resolveAssignments(ctx, place, actor, roles)
 		if err != nil {
 			return err
 		}
@@ -157,21 +163,53 @@ func (p *PBAC) lockHolder(ctx context.Context, actor Target) error {
 	return err
 }
 
-// resolveKeys looks every role up in place and returns their keys without
-// duplicates.
-func (p *PBAC) resolveKeys(ctx context.Context, place Place, roles []RoleRef) ([]Key, error) {
-	keys := make([]Key, 0, len(roles))
+const assignmentLimit = "only_for_role_id"
+
+type assignmentKey struct {
+	Role  Key `db:"role_key"`
+	Limit Key `db:"only_for_role_id"`
+}
+
+func (p *PBAC) resolveAssignments(ctx context.Context, place Place, actor Target, roles []RoleRef) ([]assignmentKey, error) {
+	keys := make([]assignmentKey, 0, len(roles))
 	for _, ref := range roles {
 		role, err := p.resolve(ctx, place, ref)
 		if err != nil {
 			return nil, err
 		}
-		if !slices.Contains(keys, role.ID) {
-			keys = append(keys, role.ID)
+		key := assignmentKey{Role: role.ID}
+		if restricted, ok := ref.(restrictedRole); ok {
+			key.Limit, err = p.resolveLimit(ctx, place, actor, restricted.limit)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if !slices.Contains(keys, key) {
+			keys = append(keys, key)
 		}
 	}
 
 	return keys, nil
+}
+
+func (p *PBAC) resolveLimit(ctx context.Context, place Place, actor Target, ref RoleRef) (Key, error) {
+	if place.global {
+		return Key{}, &InvalidRoleLimitError{Reason: "global roles cannot have an inheritance limit"}
+	}
+	if ref != nil {
+		name, key := ref.roleRef()
+		if name != "" || !key.IsZero() {
+			holder := In(&actor)
+			if err := holder.valid(); err != nil {
+				return Key{}, err
+			}
+			role, err := p.resolve(ctx, holder, ref)
+
+			return role.ID, err
+		}
+	}
+
+	return Key{}, &InvalidRoleLimitError{Reason: "the inheritance limit must name a role of the holder"}
 }
 
 // assignment is the assignment table's rows of actor.
@@ -181,34 +219,36 @@ func (p *PBAC) assignment(actor Target) *db.Query {
 		WhereEq(p.config.Columns.ModelMorphKey, actor.Key.bind())
 }
 
-func binds(keys []Key) []any {
-	values := make([]any, len(keys))
-	for i, key := range keys {
-		values[i] = key.bind()
-	}
-
-	return values
-}
-
 // assign adds the assignments actor doesn't have yet. The holder's lock keeps
 // another change from adding the same one in between.
-func (p *PBAC) assign(ctx context.Context, _ Place, actor Target, keys []Key) error {
+func (p *PBAC) assign(ctx context.Context, _ Place, actor Target, keys []assignmentKey) error {
 	if len(keys) == 0 {
 		return nil
 	}
-	columns := p.config.Columns
-
-	held, err := p.assignment(actor).WhereIn(columns.RolePivotKey, binds(keys)).Pluck[Key](ctx, columns.RolePivotKey)
+	role := p.config.Columns.RolePivotKey
+	values := make([]any, len(keys))
+	for i, key := range keys {
+		values[i] = key.Role.bind()
+	}
+	held, err := p.assignment(actor).WhereIn(role, values).
+		Select(role+" as role_key", assignmentLimit).Get[assignmentKey](ctx)
 	if err != nil {
 		return err
 	}
+
+	return p.insertAssignments(ctx, actor, keys, held)
+}
+
+func (p *PBAC) insertAssignments(ctx context.Context, actor Target, keys, held []assignmentKey) error {
+	columns := p.config.Columns
 	var rows []db.Values
 	for _, key := range keys {
 		if !slices.Contains(held, key) {
 			rows = append(rows, db.Values{
-				columns.RolePivotKey:  key.bind(),
+				columns.RolePivotKey:  key.Role.bind(),
 				"model_type":          actor.Type,
 				columns.ModelMorphKey: actor.Key.bind(),
+				assignmentLimit:       key.Limit.bind(),
 			})
 		}
 	}
@@ -219,25 +259,38 @@ func (p *PBAC) assign(ctx context.Context, _ Place, actor Target, keys []Key) er
 	return db.Table(p.config.Tables.ModelHasRoles).Insert(ctx, rows...)
 }
 
-func (p *PBAC) remove(ctx context.Context, _ Place, actor Target, keys []Key) error {
+func (p *PBAC) remove(ctx context.Context, _ Place, actor Target, keys []assignmentKey) error {
 	if len(keys) == 0 {
 		return nil
 	}
-	_, err := p.assignment(actor).WhereIn(p.config.Columns.RolePivotKey, binds(keys)).Delete(ctx)
+	role := p.config.Columns.RolePivotKey
+	_, err := p.assignment(actor).WhereGroup(func(q *db.Query) *db.Query {
+		var unrestricted []any
+		for _, key := range keys {
+			if key.Limit.IsZero() {
+				unrestricted = append(unrestricted, key.Role.bind())
+
+				continue
+			}
+			q = q.OrWhereGroup(func(q *db.Query) *db.Query {
+				return q.WhereEq(role, key.Role.bind()).WhereEq(assignmentLimit, key.Limit.bind())
+			})
+		}
+		if len(unrestricted) > 0 {
+			q = q.OrWhereGroup(func(q *db.Query) *db.Query { return q.WhereIn(role, unrestricted) })
+		}
+
+		return q
+	}).Delete(ctx)
 
 	return err
 }
 
-func (p *PBAC) sync(ctx context.Context, place Place, actor Target, keys []Key) error {
-	role := p.config.Columns.RolePivotKey
-	stale := p.assignment(actor).
-		WhereIn(role, inPlace(db.Table(p.config.Tables.Roles).Select("id"), place, ""))
-	if len(keys) > 0 {
-		stale = stale.WhereNotIn(role, binds(keys))
-	}
-	if _, err := stale.Delete(ctx); err != nil {
+func (p *PBAC) sync(ctx context.Context, place Place, actor Target, keys []assignmentKey) error {
+	inContext := inPlace(db.Table(p.config.Tables.Roles).Select("id"), place, "")
+	if _, err := p.assignment(actor).WhereIn(p.config.Columns.RolePivotKey, inContext).Delete(ctx); err != nil {
 		return err
 	}
 
-	return p.assign(ctx, place, actor, keys)
+	return p.insertAssignments(ctx, actor, keys, nil)
 }
