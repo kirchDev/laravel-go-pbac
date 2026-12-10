@@ -108,6 +108,27 @@ func TestCopiesOfOneContextCountOnceWhenTheyStoreTheSame(t *testing.T) {
 	}
 }
 
+type DirectoryTeam struct {
+	Label string `db:"name"`
+	ID    int64
+}
+
+func (DirectoryTeam) MorphName() string { return "team" }
+
+func TestCopiesOfOneContextWithTheSameColumnsCountOnceAcrossModelTypes(t *testing.T) {
+	t.Parallel()
+	ctx := newApp(t).Context()
+
+	activeCtx, err := pbac.WithContexts(ctx, &Team{ID: 7, Name: "Support"}, &DirectoryTeam{ID: 7, Label: "Support"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	active := pbac.Contexts(activeCtx)
+	if len(active) != 1 || active[0].String() != "team:7" {
+		t.Fatalf("got %v, want the one team", active)
+	}
+}
+
 func TestCopiesOfOneContextThatDifferAreAnError(t *testing.T) {
 	t.Parallel()
 	ctx := newApp(t).Context()
@@ -118,7 +139,7 @@ func TestCopiesOfOneContextThatDifferAreAnError(t *testing.T) {
 		"a missing attribute":      {&Team{ID: 7, Name: "a"}, &Team{ID: 7}},
 		"a target beside a model":  {&Team{ID: 7}, &pbac.Target{Type: "team", Key: pbac.IntKey(7)}},
 		"another key type":         {&pbac.Target{Type: "team", Key: pbac.IntKey(7)}, &pbac.Target{Type: "team", Key: pbac.TextKey("7")}},
-		"another model type":       {&Team{ID: 7}, &Squad{ID: 7}},
+		"a missing column":         {&Team{ID: 7}, &Squad{ID: 7}},
 		"nil":                      {nil},
 		"a value that is no model": {"team:7"},
 		"a model without a key":    {&Team{}},

@@ -163,30 +163,29 @@ func morphName(m reflect.Value) string {
 }
 
 // sameCopy reports whether two contexts of one identity are copies of each
-// other: two equal targets, or two models of one type that store the same.
+// other: two equal targets, or two models that store the same attributes.
 func sameCopy(a Target, aModel reflect.Value, b Target, bModel reflect.Value) bool {
 	if !aModel.IsValid() || !bModel.IsValid() {
 		return !aModel.IsValid() && !bModel.IsValid() && a == b
 	}
-	if aModel.Type() != bModel.Type() {
-		return false
+	return reflect.DeepEqual(storedAttributes(aModel), storedAttributes(bModel))
+}
+
+func storedAttributes(model reflect.Value) map[string]any {
+	// A nil embedded struct maps columns without supplying their values.
+	type absent struct{}
+	fields := db.Fields(model.Type())
+	attributes := make(map[string]any, len(fields))
+	for _, field := range fields {
+		value, err := model.FieldByIndexErr(field.Index)
+		if err != nil {
+			attributes[field.Column] = absent{}
+			continue
+		}
+		attributes[field.Column] = value.Interface()
 	}
 
-	// Only the fields mapped to columns are compared. A relation, or a field
-	// the database never sees, differs between two loads of the same row.
-	for _, field := range db.Fields(aModel.Type()) {
-		x, xErr := aModel.FieldByIndexErr(field.Index)
-		y, yErr := bModel.FieldByIndexErr(field.Index)
-		// An error is a nil embedded struct, which holds no value to compare.
-		if (xErr != nil) != (yErr != nil) {
-			return false
-		}
-		if xErr == nil && !reflect.DeepEqual(x.Interface(), y.Interface()) {
-			return false
-		}
-	}
-
-	return true
+	return attributes
 }
 
 // Place is where a role lives: among the global roles, or in one context.
