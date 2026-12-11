@@ -17,7 +17,7 @@ func TestARoleGrantsItsPermissions(t *testing.T) {
 	user := &User{ID: 1}
 
 	editor := role(t, ctx, "editor", "posts.update")
-	check(t, pbac.AssignRole(ctx, user, editor))
+	check(t, pbac.AssignRoleIn(ctx, pbac.Global(), user, editor))
 
 	if !allows(t, ctx, user, "posts.update") {
 		t.Fatal("the editor role should grant posts.update")
@@ -57,15 +57,15 @@ func TestADecisionCarriesItsReasonAndTrace(t *testing.T) {
 	t.Parallel()
 	ctx := newApp(t).Context()
 	user := &User{ID: 1}
-	check(t, pbac.AssignRole(ctx, user, role(t, ctx, "editor", "posts.update")))
+	check(t, pbac.AssignRoleIn(ctx, pbac.Global(), user, role(t, ctx, "editor", "posts.update")))
 	role(t, ctx, "viewer", "posts.delete")
 
 	allowed := must(pbac.Inspect(ctx, user, "posts.update"))
 	if !allowed.Allowed() || allowed.Denied() || allowed.Reason() != pbac.ReasonRolePermissionAllowed || allowed.Err() != nil {
 		t.Fatalf("got %+v, want an allowed decision", allowed)
 	}
-	if got, want := allowed.Trace().Formatted(), "role_permission_query(allowed=true, targeted=false) → role_permission_allowed"; got != want {
-		t.Fatalf("got trace %q, want %q", got, want)
+	if got := allowed.Trace().Formatted(); got != unredacted {
+		t.Fatalf("got trace %q, want %q", got, unredacted)
 	}
 
 	denied := must(pbac.Inspect(ctx, user, "posts.delete", pbac.TargetOf(&Post{ID: 3})))
@@ -90,7 +90,7 @@ func TestTargetedGrantsMatchTheMorphTypeAndKey(t *testing.T) {
 	editor := must(pbac.FindOrCreateRole(ctx, "editor_posts_e_and_r"))
 	check(t, editor.GivePermissionTo(ctx, "posts.view", pbac.TargetOf(e)))
 	check(t, editor.GivePermissionTo(ctx, "posts.view", pbac.TargetOf(r)))
-	check(t, pbac.AssignRole(ctx, user, editor))
+	check(t, pbac.AssignRoleIn(ctx, pbac.Global(), user, editor))
 
 	for _, tc := range []struct {
 		target []pbac.Target
@@ -115,7 +115,7 @@ func TestAGrantForEveryModelCoversEachTarget(t *testing.T) {
 	t.Parallel()
 	ctx := newApp(t).Context()
 	user := &User{ID: 1}
-	check(t, pbac.AssignRole(ctx, user, role(t, ctx, "owner", "posts.view")))
+	check(t, pbac.AssignRoleIn(ctx, pbac.Global(), user, role(t, ctx, "owner", "posts.view")))
 
 	for _, post := range []*Post{{ID: 1}, {ID: 2}} {
 		if !allows(t, ctx, user, "posts.view", pbac.TargetOf(post)) {
@@ -133,7 +133,7 @@ func TestAWriteForgetsTheCachedDecisions(t *testing.T) {
 	user := &User{ID: 1}
 	post := pbac.TargetOf(&Post{ID: 1})
 	owner := role(t, ctx, "owner")
-	check(t, pbac.AssignRole(ctx, user, owner))
+	check(t, pbac.AssignRoleIn(ctx, pbac.Global(), user, owner))
 	must(pbac.FindOrCreatePermission(ctx, "posts.view"))
 
 	if allows(t, ctx, user, "posts.view", post) {
@@ -148,7 +148,7 @@ func TestAWriteForgetsTheCachedDecisions(t *testing.T) {
 		t.Fatal("revoking should forget the cached allow")
 	}
 	check(t, owner.GivePermissionTo(ctx, "posts.view"))
-	check(t, pbac.RemoveRole(ctx, user, owner))
+	check(t, pbac.RemoveRoleIn(ctx, pbac.Global(), user, owner))
 	if allows(t, ctx, user, "posts.view", post) {
 		t.Fatal("removing the role should forget the cached allow")
 	}
@@ -158,7 +158,7 @@ func TestARepeatedCheckIsAnsweredFromMemory(t *testing.T) {
 	t.Parallel()
 	ctx := newApp(t).Context()
 	user := &User{ID: 1}
-	check(t, pbac.AssignRole(ctx, user, role(t, ctx, "editor", "posts.update")))
+	check(t, pbac.AssignRoleIn(ctx, pbac.Global(), user, role(t, ctx, "editor", "posts.update")))
 
 	if !allows(t, ctx, user, "posts.update") {
 		t.Fatal("the role grants posts.update")
@@ -179,7 +179,7 @@ func TestAnAbilityNameWithSeparatorsDoesNotCollide(t *testing.T) {
 	t.Parallel()
 	ctx := newApp(t).Context()
 	user := &User{ID: 1}
-	check(t, pbac.AssignRole(ctx, user, role(t, ctx, "editor", "a|b")))
+	check(t, pbac.AssignRoleIn(ctx, pbac.Global(), user, role(t, ctx, "editor", "a|b")))
 	must(pbac.FindOrCreatePermission(ctx, "a"))
 
 	if !allows(t, ctx, user, "a|b") {
@@ -215,7 +215,7 @@ func TestDeletingARoleOrPermissionCascades(t *testing.T) {
 	ctx := client.Context()
 	user := &User{ID: 1}
 	editor := role(t, ctx, "editor", "posts.update", "posts.delete")
-	check(t, pbac.AssignRole(ctx, user, editor))
+	check(t, pbac.AssignRoleIn(ctx, pbac.Global(), user, editor))
 
 	permission := must(pbac.FindPermission(ctx, "posts.delete"))
 	check(t, permission.Delete(ctx))
@@ -273,7 +273,7 @@ func TestLastDecisionRemembersTheLatestDecidedCheck(t *testing.T) {
 	t.Parallel()
 	ctx := newApp(t).Context()
 	user := &User{ID: 1}
-	check(t, pbac.AssignRole(ctx, user, role(t, ctx, "editor", "posts.update")))
+	check(t, pbac.AssignRoleIn(ctx, pbac.Global(), user, role(t, ctx, "editor", "posts.update")))
 
 	if pbac.LastDecision(ctx) != nil {
 		t.Fatal("no check ran yet")
@@ -292,7 +292,7 @@ func TestATargetCanStandInForAModel(t *testing.T) {
 	t.Parallel()
 	ctx := newApp(t).Context()
 	holder := &pbac.Target{Type: "user", Key: pbac.IntKey(5)}
-	check(t, pbac.AssignRole(ctx, holder, role(t, ctx, "editor", "posts.update")))
+	check(t, pbac.AssignRoleIn(ctx, pbac.Global(), holder, role(t, ctx, "editor", "posts.update")))
 
 	if !allows(t, ctx, &User{ID: 5}, "posts.update") {
 		t.Fatal("the role assigned through a Target belongs to user 5")

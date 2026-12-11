@@ -1,17 +1,17 @@
 // Package pbac is policy-based access control for Laravel for Go
-// applications, with roles, permissions, organisation-scoped authorization
-// and decision traces.
+// applications, with roles, permissions, roles that belong to a context such
+// as a team, and decision traces.
 //
 // Install it in bootstrap/app.go:
 //
 //	Packages: []laravel.Package{pbac.New()},
 //
-// The schema matches the PHP package kirchdev/laravel-pbac, so a Go and a PHP
-// application can share one database.
+// The tables are the ones the PHP package kirchdev/laravel-pbac creates.
 package pbac
 
 import (
 	"context"
+	"maps"
 
 	laravel "go.laravel.com"
 
@@ -42,11 +42,13 @@ func (p *PBAC) Register(app *laravel.Registrar) error {
 	if err := cfg.validate(); err != nil {
 		return err
 	}
+	cfg.Policies = maps.Clone(cfg.Policies)
+	cfg.Conditions = maps.Clone(cfg.Conditions)
 	p.config = cfg
 
 	app.Services(p)
 	app.Migrations(migrations.For(cfg.Schema)...)
-	app.Commands(&assignRole{pbac: p}, &revokeRole{pbac: p})
+	app.Commands(&assignRole{pbac: p}, &revokeRole{pbac: p}, &policyCommand{pbac: p})
 	if cfg.SpatieMigrationCommand {
 		app.Commands(&migrateFromSpatie{pbac: p})
 	}
@@ -62,7 +64,11 @@ func From(ctx context.Context) *PBAC {
 
 // Config returns the settings the package runs with.
 func (p *PBAC) Config() Config {
-	return p.config
+	cfg := p.config
+	cfg.Policies = maps.Clone(cfg.Policies)
+	cfg.Conditions = maps.Clone(cfg.Conditions)
+
+	return cfg
 }
 
 // Schema returns the table names, column names and key types the migrations

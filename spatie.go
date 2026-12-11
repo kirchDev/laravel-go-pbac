@@ -6,8 +6,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"net/http"
+	"regexp"
+	"slices"
 	"strconv"
+	"strings"
 
 	"go.laravel.com/console"
 	"go.laravel.com/db"
@@ -39,10 +43,16 @@ type SpatieOptions struct {
 	// GuardPrefix prefixes role and permission names with "<guard>:", which
 	// keeps several guards apart in PBAC's schema, which has none.
 	GuardPrefix bool
-	// WithTeams carries each team over as the role's organisation.
+	// WithTeams keeps spatie's teams apart: a role of a team becomes a role
+	// of that team as a context. Without it, a run that selects a role, an
+	// assignment or a direct permission of a team stops before it writes.
 	WithTeams bool
+	// TeamType is the morph type of the team model, which the roles of a team
+	// get as their context type. WithTeams requires it.
+	TeamType string
 	// CollapseDirectPermissions turns each model's direct permissions into a
-	// role of its own, named user:<model key>, assigned to that model.
+	// role of its own, assigned to that model: user:<model key> among the
+	// global roles, or user:<model key>:team:<team key> in a team.
 	CollapseDirectPermissions bool
 	// Commit keeps the result. Without it, the run happens in a transaction
 	// that is rolled back, so it only counts the rows.
@@ -75,8 +85,9 @@ type SpatieResult struct {
 	Committed bool
 }
 
-// SpatieError is a run of [MigrateFromSpatie] that couldn't start, or that
-// failed and left the PBAC tables as they were.
+// SpatieError is a run of [MigrateFromSpatie] that couldn't start, that found
+// a conflict before writing anything, or that failed and left the PBAC
+// tables as they were.
 type SpatieError struct {
 	Reason string
 	Err    error
@@ -94,8 +105,20 @@ var errDryRun = errors.New("pbac: dry run")
 
 // MigrateFromSpatie copies a spatie/laravel-permission installation's roles,
 // permissions, grants and role assignments into the PBAC tables, which
-// therefore need names of their own. Running it again updates what an
-// earlier run copied instead of copying it twice.
+// therefore need names of their own. Running it again finds what an earlier
+// run copied instead of copying it twice.
+//
+// Every conflict is found before the first write: roles that would share a
+// name in one place, a role that already exists with other grants, rows of a
+// team in a run without [SpatieOptions.WithTeams].
+//
+// Two names are the same name where the name column of the PBAC roles holds
+// them equal, which on MySQL and MariaDB usually ignores case.
+//
+// With teams, a role of a team and a global role keep the key they had in
+// spatie's table, so that key has to be of the type the PBAC keys are. A
+// global role that a model holds in a team also becomes that team's role of
+// the same name, which the model is assigned instead.
 func MigrateFromSpatie(ctx context.Context, options SpatieOptions) (SpatieResult, error) {
 	run := spatieRun{pbac: From(ctx), options: options}
 
@@ -106,6 +129,33 @@ type spatieRun struct {
 	pbac    *PBAC
 	options SpatieOptions
 	result  SpatieResult
+
+	// roles maps a source role, by its key as text, to the PBAC role it
+	// becomes.
+	roles map[string]*importedRole
+	// copies lists, per global source role, the teams it is held in.
+	copies map[string][]*teamCopy
+	// allocated is the highest role key handed out so far in a run that
+	// keeps integer source keys.
+	allocated int64
+	// asRoleName writes a name in SQL so that it compares the way the name
+	// column of the PBAC roles does.
+	asRoleName func(name string) string
+}
+
+// importedRole is where a source role goes: the source role whose key and
+// definition it takes, its team, and the PBAC role once it is written.
+type importedRole struct {
+	source Key
+	team   any
+	target any
+}
+
+// teamCopy is a team's own role for a global role that is held in the team.
+type teamCopy struct {
+	team   any
+	name   string
+	target any
 }
 
 func (r *spatieRun) run(ctx context.Context) (SpatieResult, error) {
@@ -136,6 +186,14 @@ func (r *spatieRun) run(ctx context.Context) (SpatieResult, error) {
 }
 
 func (r *spatieRun) steps(ctx context.Context) (err error) {
+	collapse, err := r.shouldCollapseDirectPermissions(ctx)
+	if err != nil {
+		return err
+	}
+	if err := r.plan(ctx, collapse); err != nil {
+		return err
+	}
+
 	if r.result.Permissions, err = r.migratePermissions(ctx); err != nil {
 		return err
 	}
@@ -148,13 +206,224 @@ func (r *spatieRun) steps(ctx context.Context) (err error) {
 	if r.result.RoleAssignments, err = r.migrateRoleAssignments(ctx); err != nil {
 		return err
 	}
-	collapse, err := r.shouldCollapseDirectPermissions(ctx)
-	if err != nil || !collapse {
+	if collapse {
+		if r.result.DirectPermissions, err = r.collapseDirectPermissions(ctx); err != nil {
+			return err
+		}
+	}
+
+	return r.alignRoleSequence(ctx)
+}
+
+// plan checks everything that can stop the run, and decides which PBAC role
+// each source role becomes. It only reads.
+func (r *spatieRun) plan(ctx context.Context, collapse bool) error {
+	if r.options.WithTeams && r.options.TeamType == "" {
+		return errors.New("pass the morph type of the team model with -team-type; -with-teams needs it")
+	}
+	if err := r.validateTeamColumns(ctx, collapse); err != nil {
 		return err
 	}
-	r.result.DirectPermissions, err = r.collapseDirectPermissions(ctx)
+	if !r.options.WithTeams {
+		if err := r.rejectTeamRows(ctx, collapse); err != nil {
+			return err
+		}
+	}
+	if r.keepsSourceKeys() && r.options.Commit && db.From(ctx).Dialect() == db.Postgres {
+		// Other inserts wait until the copied keys and the sequence agree.
+		table := db.From(ctx).Dialect().Quote(r.pbac.config.Tables.Roles)
+		if _, err := db.Exec(ctx, "LOCK TABLE "+table+" IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+			return err
+		}
+	}
 
-	return err
+	if err := r.readNameCollation(ctx); err != nil {
+		return err
+	}
+	conflicts, err := r.planRoles(ctx)
+	if err != nil {
+		return err
+	}
+	if collapse {
+		direct, err := r.directRoleConflicts(ctx)
+		if err != nil {
+			return err
+		}
+		conflicts = append(conflicts, direct...)
+	}
+	if len(conflicts) > 0 {
+		slices.Sort(conflicts)
+
+		return errors.New("conflicting roles: " + strings.Join(slices.Compact(conflicts), ", "))
+	}
+
+	return nil
+}
+
+// keepsSourceKeys reports whether a role keeps the key it had in spatie's
+// table.
+func (r *spatieRun) keepsSourceKeys() bool {
+	return r.options.WithTeams
+}
+
+// keptKey returns a source role's key as the PBAC roles store it, and false
+// for a key their key column can't hold.
+func (r *spatieRun) keptKey(source Key) (Key, bool) {
+	text := source.String()
+	switch r.pbac.config.Keys.Primary {
+	case KeyUUID:
+		return TextKey(text), isUUID(text)
+	case KeyULID:
+		return TextKey(text), isULID(text)
+	default:
+		// A driver may return an integer column as text.
+		id, err := strconv.ParseInt(text, 10, 64)
+
+		return IntKey(id), err == nil
+	}
+}
+
+func isUUID(text string) bool {
+	if len(text) != 36 {
+		return false
+	}
+	for i, c := range []byte(text) {
+		hyphen := i == 8 || i == 13 || i == 18 || i == 23
+		if hyphen != (c == '-') || !hyphen && !strings.ContainsRune("0123456789abcdefABCDEF", rune(c)) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func isULID(text string) bool {
+	if len(text) != 26 {
+		return false
+	}
+	for _, c := range strings.ToUpper(text) {
+		if !strings.ContainsRune("0123456789ABCDEFGHJKMNPQRSTVWXYZ", c) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// sqliteCollation finds the collation of the name column in the statement
+// that created a table, where SQLite alone records it.
+var sqliteCollation = regexp.MustCompile("(?i)\\bname\\b[^,(]+(?:\\([^()]+\\)[^,]*)?(?:(?:default|check|as)\\s*(?:\\(.*?\\))?[^,]*)*collate\\s+[\"'`]?(\\w+)")
+
+// readNameCollation sets asRoleName. The run finds and creates roles through
+// the name column of the PBAC roles, so the names that column holds equal
+// are one role, whatever Go's comparison says of them.
+func (r *spatieRun) readNameCollation(ctx context.Context) error {
+	table, d := r.pbac.config.Tables.Roles, db.From(ctx).Dialect()
+	switch d {
+	case db.Postgres:
+		// regcollation writes the collation as SQL: quoted, with its schema.
+		collation, err := db.SelectOne[*string](ctx,
+			"SELECT attcollation::regcollation::text FROM pg_attribute WHERE attrelid = ?::regclass AND attname = 'name'", d.Quote(table))
+		if err != nil {
+			return err
+		}
+		r.asRoleName = func(name string) string {
+			if collation == nil || *collation == "-" {
+				return "(" + name + ")"
+			}
+
+			return "(" + name + ") COLLATE " + *collation
+		}
+	case db.MySQL, db.MariaDB:
+		collation, err := db.SelectOne[*string](ctx,
+			"SELECT COLLATION_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = 'name'", table)
+		if err != nil {
+			return err
+		}
+		native := "binary"
+		if collation != nil {
+			native = *collation
+		}
+		charset, _, _ := strings.Cut(native, "_")
+		r.asRoleName = func(name string) string {
+			return "(CONVERT(" + name + " USING " + d.Quote(charset) + ")) COLLATE " + d.Quote(native)
+		}
+	default:
+		statement, err := db.SelectOne[string](ctx, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", table)
+		if err != nil {
+			return err
+		}
+		collation := "binary"
+		if match := sqliteCollation.FindStringSubmatch(statement); match != nil {
+			collation = match[1]
+		}
+		r.asRoleName = func(name string) string { return "(" + name + ") COLLATE " + d.Quote(collation) }
+	}
+
+	return nil
+}
+
+// sourceName is the name a source role gets, written in SQL over a row of
+// spatie's roles and compared the way the PBAC roles compare names. It says
+// in SQL what prefix says in Go.
+func (r *spatieRun) sourceName(ctx context.Context) string {
+	name := "name"
+	if r.options.GuardPrefix {
+		prefixed := "guard_name || ':' || name"
+		if d := db.From(ctx).Dialect(); d == db.MySQL || d == db.MariaDB {
+			prefixed = "CONCAT(guard_name, ':', name)"
+		}
+		name = "CASE WHEN guard_name IS NULL OR guard_name = '' THEN name ELSE " + prefixed + " END"
+	}
+
+	return r.asRoleName(name)
+}
+
+// sourceRolesNamed returns the source roles the run selects whose name the
+// PBAC roles hold equal to name, in key order.
+func (r *spatieRun) sourceRolesNamed(ctx context.Context, name string) ([]spatieRow, error) {
+	table := r.options.Source.Roles
+	columns := "id"
+	hasTeam, err := r.hasTeamColumn(ctx, table)
+	if err != nil {
+		return nil, err
+	}
+	d := db.From(ctx).Dialect()
+	if hasTeam {
+		columns += ", " + d.Quote(r.options.TeamColumn) + " AS team"
+	}
+	query, args := fmt.Sprintf("SELECT %s FROM %s WHERE %s = ?", columns, d.Quote(table), r.sourceName(ctx)), []any{name}
+	if r.options.Guard != "" {
+		query, args = query+" AND guard_name = ?", append(args, r.options.Guard)
+	}
+
+	return db.Select[spatieRow](ctx, query+" ORDER BY id", args...)
+}
+
+// sourceSpellings returns, per source role, the one spelling that stands for
+// every name the PBAC roles hold equal to the role's own.
+func (r *spatieRun) sourceSpellings(ctx context.Context) (map[string]string, error) {
+	query, args := fmt.Sprintf("SELECT DISTINCT %s AS spelling FROM %s", r.sourceName(ctx), db.From(ctx).Dialect().Quote(r.options.Source.Roles)), []any{}
+	if r.options.Guard != "" {
+		query, args = query+" WHERE guard_name = ?", append(args, r.options.Guard)
+	}
+	names, err := db.Select[string](ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+
+	spellings := map[string]string{}
+	for _, name := range names {
+		roles, err := r.sourceRolesNamed(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		for _, role := range roles {
+			spellings[role.ID.String()] = name
+		}
+	}
+
+	return spellings, nil
 }
 
 func (r *spatieRun) guardAgainstOverlap() error {
@@ -200,6 +469,96 @@ func (r *spatieRun) guardAgainstMissingTables(ctx context.Context) error {
 	return nil
 }
 
+// validateTeamColumns stops a run that would misread the source's teams: one
+// that needs the team column where there is none, and one whose source has a
+// unique key over a column the run doesn't know, which is most likely a team
+// column under another name.
+func (r *spatieRun) validateTeamColumns(ctx context.Context, collapse bool) error {
+	team := r.options.TeamColumn
+	for _, source := range []struct {
+		table    string
+		known    []string
+		required bool
+	}{
+		{r.options.Source.Roles, []string{"id", "name", "guard_name"}, r.options.WithTeams},
+		{r.options.Source.ModelHasRoles, []string{"role_id", "model_type", "model_id"}, r.options.WithTeams},
+		{r.options.Source.ModelHasPermissions, []string{"permission_id", "model_type", "model_id"}, r.options.WithTeams && collapse},
+	} {
+		if source.table == r.options.Source.ModelHasPermissions && !collapse {
+			continue
+		}
+		hasTeam, err := r.hasTeamColumn(ctx, source.table)
+		if err != nil {
+			return err
+		}
+		if source.required && !hasTeam {
+			return fmt.Errorf("team column [%s] does not exist on source table [%s]; pass the source's team column with -team-column", team, source.table)
+		}
+		indexes, err := schema.Indexes(ctx, source.table)
+		if err != nil {
+			return err
+		}
+		for _, index := range indexes {
+			if !index.Primary && !index.Unique {
+				continue
+			}
+			for _, column := range index.Columns {
+				if column != team && !slices.Contains(source.known, column) {
+					return fmt.Errorf(
+						"unresolved team column on source table [%s]: its key [%s] includes [%s]; pass the source's team column with -team-column",
+						source.table, index.Name, column,
+					)
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
+// rejectTeamRows stops a run without teams that selects a row of a team: as
+// a global role it would count in every team.
+func (r *spatieRun) rejectTeamRows(ctx context.Context, collapse bool) error {
+	team := r.options.TeamColumn
+	reject := func(table string, rows *db.Query, column string) error {
+		hasTeam, err := r.hasTeamColumn(ctx, table)
+		if err != nil || !hasTeam {
+			return err
+		}
+		found, err := rows.WhereNotNull(column).Exists(ctx)
+		if err != nil || !found {
+			return err
+		}
+
+		return fmt.Errorf("team-scoped rows in [%s] require -with-teams and -team-type to keep their team", table)
+	}
+
+	source := r.options.Source
+	if err := reject(source.Roles, r.guarded(db.Table(source.Roles), "guard_name"), team); err != nil {
+		return err
+	}
+	memberships := db.Table(source.ModelHasRoles+" as pivot").
+		Join(source.Roles+" as source_role", "source_role.id", "=", "pivot.role_id")
+	if err := reject(source.ModelHasRoles, r.guarded(memberships, "source_role.guard_name"), "pivot."+team); err != nil {
+		return err
+	}
+	if !collapse {
+		return nil
+	}
+	direct := db.Table(source.ModelHasPermissions+" as m").
+		Join(source.Permissions+" as p", "p.id", "=", "m.permission_id")
+
+	return reject(source.ModelHasPermissions, r.guarded(direct, "p.guard_name"), "m."+team)
+}
+
+func (r *spatieRun) guarded(q *db.Query, column string) *db.Query {
+	if r.options.Guard == "" {
+		return q
+	}
+
+	return q.WhereEq(column, r.options.Guard)
+}
+
 // raw holds a column's value as the driver returned it, so a timestamp or a
 // key is written to the PBAC tables exactly as spatie stored it.
 type raw struct {
@@ -219,7 +578,7 @@ func (v raw) Value() (driver.Value, error) { return v.value, nil }
 
 // spatieRow is a row of spatie's roles or permissions table.
 type spatieRow struct {
-	ID        int64   `db:"id"`
+	ID        Key     `db:"id"`
 	Name      string  `db:"name"`
 	GuardName *string `db:"guard_name"`
 	CreatedAt raw     `db:"created_at"`
@@ -230,8 +589,8 @@ type spatieRow struct {
 // spatieLink is a row of spatie's role_has_permissions, model_has_roles or
 // model_has_permissions table.
 type spatieLink struct {
-	RoleID       int64  `db:"role_id"`
-	PermissionID int64  `db:"permission_id"`
+	RoleID       Key    `db:"role_id"`
+	PermissionID Key    `db:"permission_id"`
 	ModelType    string `db:"model_type"`
 	ModelID      raw    `db:"model_id"`
 	Team         raw    `db:"team"`
@@ -280,62 +639,471 @@ func (r *spatieRun) migratePermissions(ctx context.Context) (int, error) {
 	return len(rows), nil
 }
 
+// teamOf returns the team a source row belongs to in a run with teams, and
+// nil otherwise and for a row of no team.
+func (r *spatieRun) teamOf(team raw) any {
+	if !r.options.WithTeams {
+		return nil
+	}
+
+	return team.value
+}
+
+// place is the unique key of a role named name in team, or among the global
+// roles for a nil team.
+func (r *spatieRun) place(name string, team any) db.Values {
+	if team == nil {
+		return db.Values{"name": name, "context_type": nil, "context_id": nil}
+	}
+
+	return db.Values{"name": name, "context_type": r.options.TeamType, "context_id": fmt.Sprint(team)}
+}
+
+// sourceGrants returns the source permissions each source role grants,
+// sorted. Roles and permissions go by the keys they have themselves: a grant
+// may spell a key another way where the source holds both spellings equal.
+func (r *spatieRun) sourceGrants(ctx context.Context) (map[string][]Key, error) {
+	source := r.options.Source
+	links, err := db.Table(source.RoleHasPermissions+" as pivot").
+		Join(source.Roles+" as source_role", "source_role.id", "=", "pivot.role_id").
+		Join(source.Permissions+" as permission", "permission.id", "=", "pivot.permission_id").
+		Select("source_role.id as role_id", "permission.id as permission_id").
+		OrderBy("permission.id").
+		Get[spatieLink](ctx)
+	if err != nil {
+		return nil, err
+	}
+	grants := map[string][]Key{}
+	for _, link := range links {
+		role := link.RoleID.String()
+		if !slices.Contains(grants[role], link.PermissionID) {
+			grants[role] = append(grants[role], link.PermissionID)
+		}
+	}
+
+	return grants, nil
+}
+
+// matchesGrants reports whether the PBAC role grants exactly the source
+// permissions as unconditional grants for every model. With allowNew the role
+// may lack some of them, which the run then adds.
+func (r *spatieRun) matchesGrants(ctx context.Context, role any, permissions []Key, allowNew bool) (bool, error) {
+	cfg := r.pbac.config
+	type grant struct {
+		Permission Key     `db:"permission"`
+		TargetType *raw    `db:"target_type"`
+		Target     *raw    `db:"target"`
+		Condition  *string `db:"condition"`
+	}
+	grants, err := db.Table(cfg.Tables.RoleHasPermissions).
+		Select(cfg.Columns.PermissionPivotKey+" as permission", "target_type", cfg.Columns.TargetMorphKey+" as target", "condition").
+		WhereEq(cfg.Columns.RolePivotKey, role).
+		Get[grant](ctx)
+	if err != nil {
+		return false, err
+	}
+
+	var expected []string
+	for _, permission := range permissions {
+		target, err := r.targetPermission(ctx, permission)
+		if err != nil {
+			return false, err
+		}
+		if target == nil {
+			if !allowNew {
+				return false, nil
+			}
+
+			continue
+		}
+		expected = append(expected, fmt.Sprint(target))
+	}
+
+	actual := make([]string, len(grants))
+	for i, g := range grants {
+		if g.Condition != nil || g.TargetType != nil && g.TargetType.value != nil || g.Target != nil && g.Target.value != nil {
+			return false, nil
+		}
+		actual[i] = g.Permission.String()
+		if !slices.Contains(expected, actual[i]) {
+			return false, nil
+		}
+	}
+	if allowNew {
+		return true, nil
+	}
+	for _, permission := range expected {
+		if !slices.Contains(actual, permission) {
+			return false, nil
+		}
+	}
+
+	return true, nil
+}
+
+// roleGroup is the source roles of one name in one team, or among the global
+// roles. Its name is the first role's; spelling stands for every name the
+// PBAC roles hold equal to it.
+type roleGroup struct {
+	name     string
+	spelling string
+	team     any
+	copies   []spatieRow
+}
+
+// planRoles decides which PBAC role each source role becomes and returns the
+// names that conflict.
+func (r *spatieRun) planRoles(ctx context.Context) ([]string, error) {
+	cfg := r.pbac.config
+	r.roles, r.copies = map[string]*importedRole{}, map[string][]*teamCopy{}
+
+	rows, _, err := r.sourceRows(ctx, r.options.Source.Roles, true)
+	if err != nil {
+		return nil, err
+	}
+	grants, err := r.sourceGrants(ctx)
+	if err != nil {
+		return nil, err
+	}
+	spellings, err := r.sourceSpellings(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var groups []*roleGroup
+	byPlace := map[[2]string]*roleGroup{}
+	for _, row := range rows {
+		name, team := r.prefix(row.Name, row.GuardName), r.teamOf(row.Team)
+		if r.keepsSourceKeys() {
+			if _, kept := r.keptKey(row.ID); !kept {
+				kind := map[KeyType]string{KeyUUID: "a UUID", KeyULID: "a ULID"}[cfg.Keys.Primary]
+				if kind == "" {
+					kind = "an integer"
+				}
+
+				return nil, fmt.Errorf(
+					"the key %s of the source role [%s] is not %s, which the keys of the PBAC roles are (Keys.Primary); -with-teams keeps the key of every role",
+					row.ID, name, kind,
+				)
+			}
+		}
+		spelling, known := spellings[row.ID.String()]
+		if !known {
+			spelling = name
+		}
+		key := [2]string{spelling, placeKey(team)}
+		if byPlace[key] == nil {
+			byPlace[key] = &roleGroup{name: name, spelling: spelling, team: team}
+			groups = append(groups, byPlace[key])
+		}
+		byPlace[key].copies = append(byPlace[key].copies, row)
+	}
+
+	held, err := r.teamsHeldIn(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var conflicts []string
+	for _, group := range groups {
+		first := group.copies[0]
+		source := first.ID.String()
+		wanted := grants[source]
+
+		if r.options.WithTeams {
+			// Two global roles of one name can't both keep their key, and two
+			// roles of one team can only be one role when they grant the same.
+			for _, copy := range group.copies[1:] {
+				if group.team == nil || !slices.Equal(grants[copy.ID.String()], wanted) {
+					conflicts = append(conflicts, group.name)
+				}
+			}
+		} else {
+			wanted = nil
+			for _, copy := range group.copies {
+				for _, permission := range grants[copy.ID.String()] {
+					if !slices.Contains(wanted, permission) {
+						wanted = append(wanted, permission)
+					}
+				}
+			}
+		}
+
+		existing, err := r.targetKey(ctx, matching(db.Table(cfg.Tables.Roles), r.place(group.name, group.team)))
+		if err != nil {
+			return nil, err
+		}
+		if r.keepsSourceKeys() {
+			kept, _ := r.keptKey(first.ID)
+			taken, err := db.Table(cfg.Tables.Roles).WhereEq("id", kept.bind()).Exists(ctx)
+			if err != nil {
+				return nil, err
+			}
+			// The key column of the PBAC roles says whether the role of that
+			// name is the one under the kept key: it may hand a key back in
+			// another spelling than it took, or tell the two spellings apart.
+			same, err := matching(db.Table(cfg.Tables.Roles), r.place(group.name, group.team)).WhereEq("id", kept.bind()).Exists(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if (taken || existing != nil) && !same {
+				conflicts = append(conflicts, group.name)
+			}
+		}
+		if existing != nil {
+			same, err := r.matchesGrants(ctx, existing, wanted, false)
+			if err != nil {
+				return nil, err
+			}
+			if !same {
+				conflicts = append(conflicts, group.name)
+			}
+		}
+
+		if r.options.WithTeams && group.team == nil {
+			for _, team := range held[source] {
+				r.copies[source] = append(r.copies[source], &teamCopy{team: team, name: group.name})
+
+				label := fmt.Sprintf("%s (team %v)", group.name, team)
+				if own := byPlace[[2]string{group.spelling, placeKey(team)}]; own != nil && !slices.Equal(grants[own.copies[0].ID.String()], wanted) {
+					conflicts = append(conflicts, label)
+				}
+				existing, err := r.targetKey(ctx, matching(db.Table(cfg.Tables.Roles), r.place(group.name, team)))
+				if err != nil {
+					return nil, err
+				}
+				if existing == nil {
+					continue
+				}
+				same, err := r.matchesGrants(ctx, existing, wanted, false)
+				if err != nil {
+					return nil, err
+				}
+				if !same {
+					conflicts = append(conflicts, label)
+				}
+			}
+		}
+
+		for _, copy := range group.copies {
+			r.roles[copy.ID.String()] = &importedRole{source: first.ID, team: group.team}
+		}
+	}
+
+	return conflicts, nil
+}
+
+// placeKey tells a team from the global roles in a map key.
+func placeKey(team any) string {
+	if team == nil {
+		return ""
+	}
+
+	return "team:" + fmt.Sprint(team)
+}
+
+// teamsHeldIn returns, per source role, the teams its assignments name, in
+// order and without duplicates. It stops at an assignment that names another
+// team than its role's own, which no place can hold.
+func (r *spatieRun) teamsHeldIn(ctx context.Context) (map[string][]any, error) {
+	held := map[string][]any{}
+	if !r.options.WithTeams {
+		return held, nil
+	}
+
+	team, source := r.options.TeamColumn, r.options.Source
+	type membership struct {
+		RoleID   Key `db:"role_id"`
+		RoleTeam raw `db:"role_team"`
+		Team     raw `db:"team"`
+	}
+	memberships, err := r.guarded(db.Table(source.ModelHasRoles+" as pivot").
+		Join(source.Roles+" as source_role", "source_role.id", "=", "pivot.role_id"), "source_role.guard_name").
+		Select("source_role.id as role_id", "source_role."+team+" as role_team", "pivot."+team+" as team").
+		WhereNotNull("pivot." + team).
+		OrderBy("source_role.id").
+		OrderBy("pivot." + team).
+		Get[membership](ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range memberships {
+		if m.RoleTeam.value != nil {
+			if fmt.Sprint(m.RoleTeam.value) != fmt.Sprint(m.Team.value) {
+				return nil, fmt.Errorf("role [%s] of team %v is assigned in team %v", m.RoleID, m.RoleTeam.value, m.Team.value)
+			}
+
+			continue
+		}
+		role := m.RoleID.String()
+		if !slices.ContainsFunc(held[role], func(t any) bool { return fmt.Sprint(t) == fmt.Sprint(m.Team.value) }) {
+			held[role] = append(held[role], m.Team.value)
+		}
+	}
+
+	return held, nil
+}
+
 func (r *spatieRun) migrateRoles(ctx context.Context) (int, error) {
-	rows, hasTeam, err := r.sourceRows(ctx, r.options.Source.Roles, true)
+	rows, _, err := r.sourceRows(ctx, r.options.Source.Roles, true)
 	if err != nil {
 		return 0, err
 	}
 	for _, row := range rows {
-		unique := db.Values{"name": r.prefix(row.Name, row.GuardName)}
-		if r.options.WithTeams {
-			var team any
-			if hasTeam {
-				team = row.Team.value
-			}
-			unique[r.pbac.config.Columns.OrganisationForeignKey] = team
+		role := r.roles[row.ID.String()]
+		if role.source != row.ID {
+			// A second role of one name in one team is the first one's role.
+			continue
 		}
-		if err := r.upsert(ctx, r.pbac.config.Tables.Roles, unique, timestamps(row), true); err != nil {
+		var id any
+		if r.keepsSourceKeys() {
+			kept, _ := r.keptKey(row.ID)
+			id = kept.bind()
+		}
+		role.target, err = r.upsertRole(ctx, r.place(r.prefix(row.Name, row.GuardName), role.team), timestamps(row), id)
+		if err != nil {
 			return 0, err
+		}
+	}
+	for _, row := range rows {
+		role := r.roles[row.ID.String()]
+		role.target = r.roles[role.source.String()].target
+	}
+
+	// In the order of the source roles, so a rerun hands out the same keys.
+	for _, row := range rows {
+		for _, copy := range r.copies[row.ID.String()] {
+			if copy.target, err = r.upsertRole(ctx, r.place(copy.name, copy.team), nil, nil); err != nil {
+				return 0, err
+			}
 		}
 	}
 
 	return len(rows), nil
 }
 
-func (r *spatieRun) links(ctx context.Context, table string, columns ...string) ([]spatieLink, error) {
+// upsertRole updates the role in place with values, or creates it, under the
+// key id when one is given, and returns its key.
+func (r *spatieRun) upsertRole(ctx context.Context, place, values db.Values, id any) (any, error) {
+	cfg := r.pbac.config
+	existing, err := r.targetKey(ctx, matching(db.Table(cfg.Tables.Roles), place))
+	if err != nil {
+		return nil, err
+	}
+	if existing != nil {
+		if len(values) > 0 {
+			_, err = db.Table(cfg.Tables.Roles).WhereEq("id", existing).Update(ctx, values)
+		}
+
+		return existing, err
+	}
+
+	row := db.Values{}
+	maps.Copy(row, place)
+	maps.Copy(row, values)
+	switch {
+	case id != nil:
+		row["id"] = id
+	case cfg.Keys.Primary != KeyID:
+		row["id"] = generateKey(cfg.Keys.Primary).bind()
+	case r.keepsSourceKeys():
+		// A new role must not take a key that a source role of a later run,
+		// such as one of another guard, will want to keep.
+		if r.allocated == 0 {
+			for _, table := range []string{cfg.Tables.Roles, r.options.Source.Roles} {
+				highest, err := db.Table(table).Max[*int64](ctx, "id")
+				if err != nil {
+					return nil, err
+				}
+				if highest != nil {
+					r.allocated = max(r.allocated, *highest)
+				}
+			}
+		}
+		r.allocated++
+		row["id"] = r.allocated
+	}
+	if _, ok := row["id"]; ok {
+		return row["id"], db.Table(cfg.Tables.Roles).Insert(ctx, row)
+	}
+	key, err := db.Table(cfg.Tables.Roles).InsertGetID(ctx, row)
+
+	return key, err
+}
+
+// alignRoleSequence moves PostgreSQL's sequence past the keys a run with
+// teams has copied, which the sequence didn't hand out. The other databases
+// continue after the highest key on their own.
+func (r *spatieRun) alignRoleSequence(ctx context.Context) error {
+	if !r.keepsSourceKeys() || r.pbac.config.Keys.Primary != KeyID || !r.options.Commit || db.From(ctx).Dialect() != db.Postgres {
+		return nil
+	}
+	table := r.pbac.config.Tables.Roles
+	sequence, err := db.SelectOne[*string](ctx, "SELECT pg_get_serial_sequence(?, 'id')", db.From(ctx).Dialect().Quote(table))
+	if err != nil || sequence == nil {
+		return err
+	}
+	highest, err := db.Table(table).Max[*int64](ctx, "id")
+	if err != nil || highest == nil {
+		return err
+	}
+	last, err := db.SelectOne[*int64](ctx, "SELECT pg_sequence_last_value(?::regclass)", *sequence)
+	if err != nil || last != nil && *last >= *highest {
+		return err
+	}
+	// Restarting is undone with the transaction, unlike setval.
+	_, err = db.Exec(ctx, fmt.Sprintf("ALTER SEQUENCE %s RESTART WITH %d", *sequence, *highest+1))
+
+	return err
+}
+
+// roleLinks reads the rows of table that refer to a source role, each under
+// the key the role itself has: the source's key column decides which role a
+// row means, whatever spelling the row has.
+func (r *spatieRun) roleLinks(ctx context.Context, table string, columns ...string) ([]spatieLink, error) {
 	hasTeam, err := r.hasTeamColumn(ctx, table)
 	if err != nil {
 		return nil, err
 	}
+	selected := []string{"source_role.id as role_id"}
+	for _, column := range columns {
+		selected = append(selected, "pivot."+column)
+	}
 	if hasTeam {
-		columns = append(columns, r.options.TeamColumn+" as team")
+		selected = append(selected, "pivot."+r.options.TeamColumn+" as team")
 	}
 
-	return db.Table(table).Select(columns...).OrderBy(columns[0]).Get[spatieLink](ctx)
+	return db.Table(table+" as pivot").
+		Join(r.options.Source.Roles+" as source_role", "source_role.id", "=", "pivot.role_id").
+		Select(selected...).
+		OrderBy("source_role.id").
+		Get[spatieLink](ctx)
 }
 
 func (r *spatieRun) migrateRolePermissions(ctx context.Context) (int, error) {
-	links, err := r.links(ctx, r.options.Source.RoleHasPermissions, "role_id", "permission_id")
+	links, err := r.roleLinks(ctx, r.options.Source.RoleHasPermissions, "permission_id")
 	if err != nil {
 		return 0, err
 	}
-	columns, count := r.pbac.config.Columns, 0
+	count := 0
 	for _, link := range links {
-		role, permission, err := r.targetRoleAndPermission(ctx, link)
+		role := r.roles[link.RoleID.String()]
+		permission, err := r.targetPermission(ctx, link.PermissionID)
 		if err != nil {
 			return 0, err
 		}
 		if role == nil || permission == nil {
 			continue
 		}
-		unique := db.Values{
-			columns.RolePivotKey:       role,
-			columns.PermissionPivotKey: permission,
-			"target_type":              nil,
-			columns.TargetMorphKey:     nil,
+		// A team's own role for a global role grants what the global one does.
+		destinations := []any{role.target}
+		for _, copy := range r.copies[link.RoleID.String()] {
+			destinations = append(destinations, copy.target)
 		}
-		if err := r.upsert(ctx, r.pbac.config.Tables.RoleHasPermissions, unique, nil, false); err != nil {
-			return 0, err
+		for _, destination := range destinations {
+			if err := r.importGrant(ctx, destination, permission); err != nil {
+				return 0, err
+			}
 		}
 		count++
 	}
@@ -343,35 +1111,40 @@ func (r *spatieRun) migrateRolePermissions(ctx context.Context) (int, error) {
 	return count, nil
 }
 
-func (r *spatieRun) targetRoleAndPermission(ctx context.Context, link spatieLink) (role, permission any, err error) {
-	if role, err = r.targetRole(ctx, link.RoleID); err != nil {
-		return nil, nil, err
-	}
-	permission, err = r.targetPermission(ctx, link.PermissionID)
+func (r *spatieRun) importGrant(ctx context.Context, role, permission any) error {
+	return r.pbac.ensureGrant(ctx, role, permission, nil, nil)
+}
 
-	return role, permission, err
+func (r *spatieRun) importAssignment(ctx context.Context, role any, link spatieLink) error {
+	columns := r.pbac.config.Columns
+
+	return r.upsert(ctx, r.pbac.config.Tables.ModelHasRoles, db.Values{
+		columns.RolePivotKey:  role,
+		"model_type":          link.ModelType,
+		columns.ModelMorphKey: link.ModelID.value,
+	}, nil, false)
 }
 
 func (r *spatieRun) migrateRoleAssignments(ctx context.Context) (int, error) {
-	links, err := r.links(ctx, r.options.Source.ModelHasRoles, "role_id", "model_type", "model_id")
+	links, err := r.roleLinks(ctx, r.options.Source.ModelHasRoles, "model_type", "model_id")
 	if err != nil {
 		return 0, err
 	}
-	columns, count := r.pbac.config.Columns, 0
+	count := 0
 	for _, link := range links {
-		role, err := r.targetRole(ctx, link.RoleID)
-		if err != nil {
-			return 0, err
-		}
+		role := r.roles[link.RoleID.String()]
 		if role == nil {
 			continue
 		}
-		unique := db.Values{
-			columns.RolePivotKey:  role,
-			"model_type":          link.ModelType,
-			columns.ModelMorphKey: link.ModelID.value,
+		target := role.target
+		if team := r.teamOf(link.Team); role.team == nil && team != nil {
+			for _, copy := range r.copies[link.RoleID.String()] {
+				if fmt.Sprint(copy.team) == fmt.Sprint(team) {
+					target = copy.target
+				}
+			}
 		}
-		if err := r.upsert(ctx, r.pbac.config.Tables.ModelHasRoles, unique, nil, false); err != nil {
+		if err := r.importAssignment(ctx, target, link); err != nil {
 			return 0, err
 		}
 		count++
@@ -388,12 +1161,172 @@ func (r *spatieRun) shouldCollapseDirectPermissions(ctx context.Context) (bool, 
 	return schema.HasTable(ctx, r.options.Source.ModelHasPermissions)
 }
 
+// directPermissions reads the direct permissions the run selects, by model.
+func (r *spatieRun) directPermissions(ctx context.Context) ([]spatieLink, error) {
+	source := r.options.Source
+	columns := []string{"m.model_id", "m.permission_id", "m.model_type"}
+	hasTeam, err := r.hasTeamColumn(ctx, source.ModelHasPermissions)
+	if err != nil {
+		return nil, err
+	}
+	if hasTeam {
+		columns = append(columns, "m."+r.options.TeamColumn+" as team")
+	}
+	query := db.Table(source.ModelHasPermissions+" as m").
+		Join(source.Permissions+" as p", "p.id", "=", "m.permission_id").
+		Select(columns...).
+		OrderBy("m.model_id").
+		OrderBy("m.permission_id")
+
+	return r.guarded(query, "p.guard_name").Get[spatieLink](ctx)
+}
+
+// directRoleName is the name of the role that holds a model's direct
+// permissions of team.
+func directRoleName(link spatieLink, team any) string {
+	name := fmt.Sprintf("user:%v", link.ModelID.value)
+	if team != nil {
+		name += fmt.Sprintf(":team:%v", team)
+	}
+
+	return name
+}
+
+// sharedDirectRoleNames returns the names that the roles for the direct
+// permissions of more than one model would get in one place. The database
+// builds the names as directRoleName does and groups them the way the PBAC
+// roles compare names; the models stay apart byte for byte.
+func (r *spatieRun) sharedDirectRoleNames(ctx context.Context) ([]string, error) {
+	d, source := db.From(ctx).Dialect(), r.options.Source
+	mysql := d == db.MySQL || d == db.MariaDB
+	exact := func(column string) string {
+		column = "m." + d.Quote(column)
+		switch {
+		case mysql:
+			return "BINARY CONVERT(" + column + " USING utf8mb4)"
+		case d == db.Postgres:
+			return "CAST(" + column + ` AS TEXT) COLLATE "C"`
+		default:
+			return "CAST(" + column + " AS TEXT) COLLATE BINARY"
+		}
+	}
+	team := "NULL"
+	if r.options.WithTeams {
+		team = exact(r.options.TeamColumn)
+	}
+	name := "'user:' || model_id || CASE WHEN team_id IS NULL THEN '' ELSE ':team:' || team_id END"
+	if mysql {
+		name = "CONCAT('user:', model_id, CASE WHEN team_id IS NULL THEN '' ELSE CONCAT(':team:', team_id) END)"
+	}
+	guard, args := "", []any{}
+	if r.options.Guard != "" {
+		guard, args = " WHERE p.guard_name = ?", append(args, r.options.Guard)
+	}
+	grouped := r.asRoleName("role_name")
+
+	return db.Select[string](ctx, fmt.Sprintf(
+		`SELECT %[1]s AS name FROM (
+			SELECT holders.*, %[2]s AS role_name FROM (
+				SELECT DISTINCT %[3]s AS model_type, %[4]s AS model_id, %[5]s AS team_id
+				FROM %[6]s m JOIN %[7]s p ON p.id = m.permission_id%[8]s
+			) holders
+		) principals GROUP BY %[1]s, team_id HAVING COUNT(*) > 1`,
+		grouped, name, exact("model_type"), exact("model_id"), team,
+		d.Quote(source.ModelHasPermissions), d.Quote(source.Permissions), guard,
+	), args...)
+}
+
+// directRoleConflicts returns the names of the roles for direct permissions
+// that can't be created: two models that would share one, a name a source
+// role already has in that place, and an existing role that isn't the one an
+// earlier run made for the same model.
+func (r *spatieRun) directRoleConflicts(ctx context.Context) ([]string, error) {
+	cfg := r.pbac.config
+	links, err := r.directPermissions(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	type holder struct {
+		link        spatieLink
+		team        any
+		permissions []Key
+	}
+	var holders []*holder
+	byIdentity := map[[3]string]*holder{}
+	for _, link := range links {
+		team := r.teamOf(link.Team)
+		identity := [3]string{link.ModelType, fmt.Sprint(link.ModelID.value), placeKey(team)}
+		if byIdentity[identity] == nil {
+			byIdentity[identity] = &holder{link: link, team: team}
+			holders = append(holders, byIdentity[identity])
+		}
+		byIdentity[identity].permissions = append(byIdentity[identity].permissions, link.PermissionID)
+	}
+
+	conflicts, err := r.sharedDirectRoleNames(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, h := range holders {
+		name := directRoleName(h.link, h.team)
+		sourceRoles, err := r.sourceRolesNamed(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		if slices.ContainsFunc(sourceRoles, func(role spatieRow) bool {
+			if placeKey(r.teamOf(role.Team)) == placeKey(h.team) {
+				return true
+			}
+
+			return slices.ContainsFunc(r.copies[role.ID.String()], func(copy *teamCopy) bool { return placeKey(copy.team) == placeKey(h.team) })
+		}) {
+			conflicts = append(conflicts, name)
+
+			continue
+		}
+
+		existing, err := r.targetKey(ctx, matching(db.Table(cfg.Tables.Roles), r.place(name, h.team)))
+		if err != nil {
+			return nil, err
+		}
+		if existing == nil {
+			continue
+		}
+		members := db.Table(cfg.Tables.ModelHasRoles).WhereEq(cfg.Columns.RolePivotKey, existing)
+		total, err := members.Count(ctx)
+		if err != nil {
+			return nil, err
+		}
+		owned, err := db.Table(cfg.Tables.ModelHasRoles).
+			WhereEq(cfg.Columns.RolePivotKey, existing).
+			WhereEq("model_type", h.link.ModelType).
+			WhereEq(cfg.Columns.ModelMorphKey, h.link.ModelID.value).
+			Exists(ctx)
+		if err != nil {
+			return nil, err
+		}
+		same := false
+		if total == 1 && owned {
+			if same, err = r.matchesGrants(ctx, existing, h.permissions, true); err != nil {
+				return nil, err
+			}
+		}
+		if !same {
+			conflicts = append(conflicts, name)
+		}
+	}
+
+	return conflicts, nil
+}
+
 func (r *spatieRun) collapseDirectPermissions(ctx context.Context) (int, error) {
-	links, err := r.links(ctx, r.options.Source.ModelHasPermissions, "model_id", "permission_id", "model_type")
+	links, err := r.directPermissions(ctx)
 	if err != nil {
 		return 0, err
 	}
-	cfg, count := r.pbac.config, 0
+	now := db.Values{"created_at": db.Raw("CURRENT_TIMESTAMP"), "updated_at": db.Raw("CURRENT_TIMESTAMP")}
+	count := 0
 	for _, link := range links {
 		permission, err := r.targetPermission(ctx, link.PermissionID)
 		if err != nil {
@@ -403,31 +1336,21 @@ func (r *spatieRun) collapseDirectPermissions(ctx context.Context) (int, error) 
 			continue
 		}
 
-		unique := db.Values{"name": fmt.Sprintf("user:%v", link.ModelID.value)}
-		if r.options.WithTeams {
-			unique[cfg.Columns.OrganisationForeignKey] = link.Team.value
-		}
-		if err := r.upsert(ctx, cfg.Tables.Roles, unique, db.Values{"created_at": db.Raw("CURRENT_TIMESTAMP"), "updated_at": db.Raw("CURRENT_TIMESTAMP")}, true); err != nil {
-			return 0, err
-		}
-		role, err := matching(db.Table(cfg.Tables.Roles), unique).Value[Key](ctx, "id")
+		team := r.teamOf(link.Team)
+		place := r.place(directRoleName(link, team), team)
+		role, err := r.targetKey(ctx, matching(db.Table(r.pbac.config.Tables.Roles), place))
 		if err != nil {
 			return 0, err
 		}
-
-		if err := r.upsert(ctx, cfg.Tables.RoleHasPermissions, db.Values{
-			cfg.Columns.RolePivotKey:       role.bind(),
-			cfg.Columns.PermissionPivotKey: permission,
-			"target_type":                  nil,
-			cfg.Columns.TargetMorphKey:     nil,
-		}, nil, false); err != nil {
+		if role == nil {
+			if role, err = r.upsertRole(ctx, place, now, nil); err != nil {
+				return 0, err
+			}
+		}
+		if err := r.importGrant(ctx, role, permission); err != nil {
 			return 0, err
 		}
-		if err := r.upsert(ctx, cfg.Tables.ModelHasRoles, db.Values{
-			cfg.Columns.RolePivotKey:  role.bind(),
-			"model_type":              link.ModelType,
-			cfg.Columns.ModelMorphKey: link.ModelID.value,
-		}, nil, false); err != nil {
+		if err := r.importAssignment(ctx, role, link); err != nil {
 			return 0, err
 		}
 		count++
@@ -436,24 +1359,9 @@ func (r *spatieRun) collapseDirectPermissions(ctx context.Context) (int, error) 
 	return count, nil
 }
 
-// targetRole returns the key of the PBAC role a spatie role was copied to, or
-// nil when it wasn't, such as a role of a guard the run left out.
-func (r *spatieRun) targetRole(ctx context.Context, id int64) (any, error) {
-	rows, hasTeam, err := r.sourceRowByID(ctx, r.options.Source.Roles, id)
-	if err != nil || rows == nil {
-		return nil, err
-	}
-	query := db.Table(r.pbac.config.Tables.Roles).WhereEq("name", r.prefix(rows.Name, rows.GuardName))
-	if r.options.WithTeams && hasTeam {
-		query = matching(query, db.Values{r.pbac.config.Columns.OrganisationForeignKey: rows.Team.value})
-	}
-
-	return r.targetKey(ctx, query)
-}
-
 // targetPermission returns the key of the PBAC permission a spatie
 // permission was copied to, or nil when it wasn't.
-func (r *spatieRun) targetPermission(ctx context.Context, id int64) (any, error) {
+func (r *spatieRun) targetPermission(ctx context.Context, id Key) (any, error) {
 	row, _, err := r.sourceRowByID(ctx, r.options.Source.Permissions, id)
 	if err != nil || row == nil {
 		return nil, err
@@ -462,7 +1370,7 @@ func (r *spatieRun) targetPermission(ctx context.Context, id int64) (any, error)
 	return r.targetKey(ctx, db.Table(r.pbac.config.Tables.Permissions).WhereEq("name", r.prefix(row.Name, row.GuardName)))
 }
 
-func (r *spatieRun) sourceRowByID(ctx context.Context, table string, id int64) (*spatieRow, bool, error) {
+func (r *spatieRun) sourceRowByID(ctx context.Context, table string, id Key) (*spatieRow, bool, error) {
 	columns := []string{"id", "name", "guard_name"}
 	hasTeam, err := r.hasTeamColumn(ctx, table)
 	if err != nil {
@@ -471,7 +1379,7 @@ func (r *spatieRun) sourceRowByID(ctx context.Context, table string, id int64) (
 	if hasTeam {
 		columns = append(columns, r.options.TeamColumn+" as team")
 	}
-	rows, err := db.Table(table).Select(columns...).WhereEq("id", id).Limit(1).Get[spatieRow](ctx)
+	rows, err := db.Table(table).Select(columns...).WhereEq("id", id.bind()).Limit(1).Get[spatieRow](ctx)
 	if err != nil || len(rows) == 0 {
 		return nil, hasTeam, err
 	}
@@ -576,8 +1484,9 @@ func (c *migrateFromSpatie) Flags(flags *flag.FlagSet) {
 	flags.StringVar(&c.options.TeamColumn, "team-column", defaults.TeamColumn, "Spatie team `column` on roles, model_has_roles and model_has_permissions")
 	flags.StringVar(&c.options.Guard, "guard", "", "Only migrate rows whose guard_name is `guard` (otherwise every guard)")
 	flags.BoolVar(&c.options.GuardPrefix, "guard-prefix", false, `Prefix permission and role names with "<guard>:"`)
-	flags.BoolVar(&c.options.WithTeams, "with-teams", false, "Carry the team over as the role's organisation")
-	flags.BoolVar(&c.options.CollapseDirectPermissions, "collapse-direct-permissions", false, `Turn model_has_permissions into per-model roles named "user:<id>"`)
+	flags.BoolVar(&c.options.WithTeams, "with-teams", false, "Keep each team's roles as roles of that team (needs -team-type)")
+	flags.StringVar(&c.options.TeamType, "team-type", "", "Morph `type` of the team model, the context type of the roles of a team")
+	flags.BoolVar(&c.options.CollapseDirectPermissions, "collapse-direct-permissions", false, `Turn model_has_permissions into per-model roles named "user:<id>", or "user:<id>:team:<team>" in a team`)
 	flags.BoolVar(&c.options.Commit, "commit", false, "Keep the result. Without it, the run is a dry run in a rolled-back transaction")
 }
 

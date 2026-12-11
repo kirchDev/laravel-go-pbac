@@ -19,12 +19,12 @@ var production = laraveltest.Env(map[string]string{"APP_ENV": "production", "APP
 func allowedDecision(t *testing.T, ctx context.Context) *pbac.Decision {
 	t.Helper()
 	user := &User{ID: 1}
-	check(t, pbac.AssignRole(ctx, user, role(t, ctx, "editor", "posts.update")))
+	check(t, pbac.AssignRoleIn(ctx, pbac.Global(), user, role(t, ctx, "editor", "posts.update")))
 
 	return must(pbac.Inspect(ctx, user, "posts.update"))
 }
 
-const unredacted = "role_permission_query(allowed=true, targeted=false) → role_permission_allowed"
+const unredacted = "role_permission_grant(role_id=1, role=editor, context_type=, context_id=, holder_type=user, holder_id=1) → role_permission_query(allowed=true, targeted=false) → role_permission_allowed"
 
 func TestTracesAreRedactedInProduction(t *testing.T) {
 	t.Parallel()
@@ -34,7 +34,7 @@ func TestTracesAreRedactedInProduction(t *testing.T) {
 	if !trace.IsRedacted() {
 		t.Fatal("production without APP_DEBUG redacts")
 	}
-	if got := trace.Formatted(); got != "role_permission_query → role_permission_allowed" {
+	if got := trace.Formatted(); got != "role_permission_grant → role_permission_query → role_permission_allowed" {
 		t.Fatalf("got %q, want the step names only", got)
 	}
 	for _, entry := range trace.Visible() {
@@ -42,10 +42,10 @@ func TestTracesAreRedactedInProduction(t *testing.T) {
 			t.Fatalf("got %v, want no context", entry)
 		}
 	}
-	if all := trace.All(); len(all[0].Context) != 2 {
+	if all := trace.All(); len(all[0].Context) != 6 || len(all[1].Context) != 2 {
 		t.Fatalf("All keeps the context, got %v", all)
 	}
-	want := []pbac.TraceEntry{{Step: "role_permission_query"}, {Step: "role_permission_allowed"}}
+	want := []pbac.TraceEntry{{Step: "role_permission_grant"}, {Step: "role_permission_query"}, {Step: "role_permission_allowed"}}
 	if got := trace.Redacted(); !slices.EqualFunc(got, want, func(a, b pbac.TraceEntry) bool { return a.Step == b.Step && len(a.Context) == 0 }) {
 		t.Fatalf("got %v", got)
 	}
@@ -83,7 +83,7 @@ func TestWithUnredactedTraceShowsTheFullTrace(t *testing.T) {
 	t.Parallel()
 	ctx := newApp(t, production).Context()
 	user := &User{ID: 1}
-	check(t, pbac.AssignRole(ctx, user, role(t, ctx, "editor", "posts.update")))
+	check(t, pbac.AssignRoleIn(ctx, pbac.Global(), user, role(t, ctx, "editor", "posts.update")))
 
 	redacted := must(pbac.Inspect(ctx, user, "posts.update"))
 	debug := pbac.WithUnredactedTrace(ctx)
@@ -150,11 +150,11 @@ func capture(t *testing.T) *records {
 }
 
 func TestDenialsAreLoggedWhenAskedFor(t *testing.T) {
-	client := newApp(t, withOrganisations, laraveltest.Env(map[string]string{"PBAC_TRACE_LOG": "true"}))
-	ctx := pbac.WithOrganisation(client.Context(), 4)
+	client := newApp(t, laraveltest.Env(map[string]string{"PBAC_TRACE_LOG": "true"}))
+	ctx := within(t, client.Context(), &Team{ID: 4})
 	recorder := capture(t)
 	user := &User{ID: 1}
-	check(t, pbac.AssignRole(ctx, user, role(t, ctx, "editor", "posts.update")))
+	check(t, pbac.AssignRoleIn(ctx, pbac.Global(), user, role(t, ctx, "editor", "posts.update")))
 	must(pbac.FindOrCreatePermission(ctx, "posts.delete"))
 
 	must(pbac.Inspect(ctx, user, "posts.update"))
@@ -167,13 +167,13 @@ func TestDenialsAreLoggedWhenAskedFor(t *testing.T) {
 		t.Fatalf("got %v, want the fresh denial only", logged)
 	}
 	want := map[string]string{
-		"level":           "INFO",
-		"allowed":         "false",
-		"reason":          pbac.ReasonNoMatchingRolePermission,
-		"ability":         "posts.delete",
-		"actor":           "user:1",
-		"organisation_id": "4",
-		"trace":           "role_permission_query(allowed=false, targeted=false) → no_matching_role_permission",
+		"level":    "INFO",
+		"allowed":  "false",
+		"reason":   pbac.ReasonNoMatchingRolePermission,
+		"ability":  "posts.delete",
+		"actor":    "user:1",
+		"contexts": "[team:4]",
+		"trace":    "role_permission_query(allowed=false, targeted=false) → no_matching_role_permission",
 	}
 	for key, value := range want {
 		if logged[0][key] != value {
@@ -188,7 +188,7 @@ func TestEveryDecisionIsLoggedOnAll(t *testing.T) {
 	})).Context()
 	recorder := capture(t)
 	user := &User{ID: 1}
-	check(t, pbac.AssignRole(ctx, user, role(t, ctx, "editor", "posts.update")))
+	check(t, pbac.AssignRoleIn(ctx, pbac.Global(), user, role(t, ctx, "editor", "posts.update")))
 
 	must(pbac.Inspect(ctx, user, "posts.update"))
 

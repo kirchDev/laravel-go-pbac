@@ -7,7 +7,7 @@ import (
 )
 
 // assignedRoles is actor's role assignments joined to their roles, in any
-// organisation.
+// place.
 func (p *PBAC) assignedRoles(actor Target) *db.Query {
 	s := p.config.Schema
 
@@ -17,33 +17,10 @@ func (p *PBAC) assignedRoles(actor Target) *db.Query {
 		WhereEq("model_roles."+s.Columns.ModelMorphKey, actor.Key.bind())
 }
 
-// actorRoles is [PBAC.assignedRoles], limited to the roles that apply in the
-// active organisation: the global roles, plus the organisation's own.
-func (p *PBAC) actorRoles(ctx context.Context, actor Target) *db.Query {
-	query := p.assignedRoles(actor)
-	if !p.config.OrganisationEnabled {
-		return query
-	}
-
-	column := "roles." + p.config.Columns.OrganisationForeignKey
-	organisation, ok := CurrentOrganisation(ctx)
-
-	return query.WhereGroup(func(q *db.Query) *db.Query {
-		q = q.WhereNull(column)
-		if ok {
-			q = q.OrWhereEq(column, organisation.bind())
-		}
-
-		return q
-	})
-}
-
-// actorGrants is [PBAC.actorRoles] joined to the grants of those roles.
-func (p *PBAC) actorGrants(ctx context.Context, actor Target) *db.Query {
+func (p *PBAC) roleGrants(roles *db.Query) *db.Query {
 	s := p.config.Schema
 
-	return p.actorRoles(ctx, actor).
-		Join(s.Tables.RoleHasPermissions+" as role_permissions", "roles.id", "=", "role_permissions."+s.Columns.RolePivotKey)
+	return roles.Join(s.Tables.RoleHasPermissions+" as role_permissions", "roles.id", "=", "role_permissions."+s.Columns.RolePivotKey)
 }
 
 // untargeted limits grants to those for every model.
@@ -52,14 +29,13 @@ func (p *PBAC) untargeted(q *db.Query) *db.Query {
 		WhereNull("role_permissions." + p.config.Columns.TargetMorphKey)
 }
 
-// actorHasPermission reports whether one of actor's roles that apply grants
-// permission for every model, or for target. It is the one query every check
-// comes down to.
-func (p *PBAC) actorHasPermission(ctx context.Context, actor Target, permission Key, target *Target) (bool, error) {
+// grantingRole returns the first matching live assignment and whether a
+// candidate depends on inheritance or a condition.
+func (p *PBAC) grantingRole(ctx context.Context, actor Target, permission Permission, target *Target, contexts []Target) (*roleAssignment, bool, error) {
 	columns := p.config.Columns
 
-	return p.actorGrants(ctx, actor).
-		WhereEq("role_permissions."+columns.PermissionPivotKey, permission.bind()).
+	query := p.roleGrants(p.effectiveRoles(actor, contexts)).
+		WhereEq("role_permissions."+columns.PermissionPivotKey, permission.ID.bind()).
 		WhereGroup(func(q *db.Query) *db.Query {
 			q = q.WhereGroup(p.untargeted)
 			if target != nil {
@@ -70,49 +46,60 @@ func (p *PBAC) actorHasPermission(ctx context.Context, actor Target, permission 
 			}
 
 			return q
-		}).
-		Exists(ctx)
+		})
+
+	query = query.Select("role_permissions.condition").
+		OrderBy("roles.id").OrderBy("sources.inherited").OrderBy("sources.holder_type").OrderBy("sources.holder_key")
+	roles, inherited, err := liveAssignments(ctx, query)
+	if err != nil {
+		return nil, inherited, err
+	}
+
+	dynamic := inherited
+	for _, role := range roles {
+		dynamic = dynamic || role.Condition != nil
+	}
+	for _, role := range roles {
+		if role.Condition == nil || p.conditionAllows(ctx, *role.Condition, actor.record, permission, target) {
+			return &role, dynamic, nil
+		}
+	}
+
+	return nil, dynamic, nil
 }
 
-// untargetedPermissionNames returns the names of the permissions actor's
-// roles that apply grant for every model, sorted.
+// untargetedPermissionNames returns sorted names of unconditional grants for
+// every model from the actor's roles that count in the active contexts.
 func (p *PBAC) untargetedPermissionNames(ctx context.Context, actor Target) ([]string, error) {
 	s := p.config.Schema
-	query := p.actorGrants(ctx, actor).
+	query := p.roleGrants(p.effectiveRoles(actor, activeContexts(ctx))).
 		Join(s.Tables.Permissions+" as permissions", "role_permissions."+s.Columns.PermissionPivotKey, "=", "permissions.id").
+		WhereNull("role_permissions.condition").
 		WhereNotNull("permissions.name").
 		WhereNe("permissions.name", "").
-		Select("permissions.name").
-		Distinct().
+		Select("permissions.name as permission_name").
 		OrderBy("permissions.name")
 
-	names, err := p.untargeted(query).Pluck[string](ctx, "permissions.name")
-	if names == nil {
-		names = []string{}
+	assignments, _, err := liveAssignments(ctx, p.untargeted(query))
+	names := []string{}
+	seen := make(map[string]bool)
+	for _, assignment := range assignments {
+		if !seen[assignment.PermissionName] {
+			seen[assignment.PermissionName] = true
+			names = append(names, assignment.PermissionName)
+		}
 	}
 
 	return names, err
 }
 
-// roleList returns every role assigned to actor, in any organisation,
-// ordered by name.
+// roleList returns directly assigned roles, one entry per role even when
+// several assignments have different limits.
 func (p *PBAC) roleList(ctx context.Context, actor Target) ([]Role, error) {
-	query := p.assignedRoles(actor).Select(p.roleColumns("roles.")...).OrderBy("roles.name")
-	roles, err := query.Get[Role](ctx)
+	roles, err := roleColumns(p.assignedRoles(actor), "roles.").Distinct().OrderBy("roles.name").OrderBy("roles.id").Get[Role](ctx)
 	if roles == nil {
 		roles = []Role{}
 	}
 
 	return roles, err
-}
-
-// roleColumns are the columns a [Role] reads, from a table whose columns
-// prefix names.
-func (p *PBAC) roleColumns(prefix string) []string {
-	columns := []string{prefix + "id", prefix + "name"}
-	if p.config.OrganisationEnabled {
-		columns = append(columns, prefix+p.config.Columns.OrganisationForeignKey+" as organisation_id")
-	}
-
-	return columns
 }
