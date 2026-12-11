@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.2.0](https://github.com/kirchDev/laravel-go-pbac/compare/v0.1.1...v0.2.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* support Laravel for Go v0.3.0 ([#27](https://github.com/kirchDev/laravel-go-pbac/issues/27))
+* add access policies independent of roles ([#22](https://github.com/kirchDev/laravel-go-pbac/issues/22))
+* replace organisations with contexts ([#19](https://github.com/kirchDev/laravel-go-pbac/issues/19))
+
+### Features
+
+* add access policies independent of roles ([#22](https://github.com/kirchDev/laravel-go-pbac/issues/22)) ([1f5d9e5](https://github.com/kirchDev/laravel-go-pbac/commit/1f5d9e57f01e81205088c21585d1034bbaddd6db))
+* add conditions to role permissions ([#21](https://github.com/kirchDev/laravel-go-pbac/issues/21)) ([bc4a600](https://github.com/kirchDev/laravel-go-pbac/commit/bc4a600c2da18ffafa4fe3ab3444970be31e2197))
+* clean up access data for deleted models ([#28](https://github.com/kirchDev/laravel-go-pbac/issues/28)) ([60613ca](https://github.com/kirchDev/laravel-go-pbac/commit/60613cad3a020f52860d0b7df8bbaf6664c54ed9))
+* let members inherit the roles of their team ([#20](https://github.com/kirchDev/laravel-go-pbac/issues/20)) ([c4da4d8](https://github.com/kirchDev/laravel-go-pbac/commit/c4da4d8e13363e73fa9bc8688f6101fa385e619d))
+* replace organisations with contexts ([#19](https://github.com/kirchDev/laravel-go-pbac/issues/19)) ([e2ad6d5](https://github.com/kirchDev/laravel-go-pbac/commit/e2ad6d52e4faf82e26db3b5d39e6c368c485a039))
+* support Laravel for Go v0.3.0 ([#27](https://github.com/kirchDev/laravel-go-pbac/issues/27)) ([4719280](https://github.com/kirchDev/laravel-go-pbac/commit/4719280e05eda325a448a4ccf81a6de5848f5528))
+
 ## [0.1.1](https://github.com/kirchDev/laravel-go-pbac/compare/v0.1.0...v0.1.1) (2026-12-08)
 
 
