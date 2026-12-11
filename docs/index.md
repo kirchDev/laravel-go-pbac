@@ -1,6 +1,7 @@
 ---
-title: Laravel Go PBAC
+title: laravel-go-pbac documentation
 description: Policy-based access control for Laravel for Go.
+icon: lucide:book-open-text
 navigation: false
 ---
 

@@ -8,7 +8,9 @@
 [![Release](https://img.shields.io/github/v/release/kirchDev/laravel-go-pbac?style=flat-square&color=4f46e5)](https://github.com/kirchDev/laravel-go-pbac/releases)
 [![Tests](https://img.shields.io/github/actions/workflow/status/kirchDev/laravel-go-pbac/ci.yml?branch=main&style=flat-square&label=tests)](https://github.com/kirchDev/laravel-go-pbac/actions/workflows/ci.yml)
 
-**[📚 Documentation](https://laravel-pbac.duxt.page/go)** · Also for [Laravel](https://github.com/kirchDev/laravel-pbac) and [Laravel for Rust](https://github.com/kirchDev/laravel-rust-pbac)
+**[📚 Documentation](https://laravel-pbac.duxt.page/go)**
+
+Also for [Laravel](https://github.com/kirchDev/laravel-pbac) and [Laravel for Rust](https://github.com/kirchDev/laravel-rust-pbac)
 
 </div>
 
@@ -32,7 +34,7 @@ func allowEditor(ctx context.Context, user *User) (bool, error) {
 
 That's it. A role, a permission and a check, in the same database a Laravel app can share.
 
-## 📦 Installation
+## 📦 Install & run
 
 Requires Laravel for Go v0.3.0 and Go 1.27 or later.
 
