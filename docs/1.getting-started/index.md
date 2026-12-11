@@ -16,5 +16,7 @@ PBAC writes the same tables as the PHP package [laravel-pbac](https://github.com
 
 Start with the installation, then make your first check. The complete example shows global, organisation and team roles working together.
 
+To see how PBAC differs from Casbin and from Laravel for Go's own policies, [compare it with other packages](/getting-started/comparison).
+
 ::page-cards
 ::
