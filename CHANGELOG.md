@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/kirchDev/laravel-go-pbac/compare/v0.2.0...v0.3.0) (2026-12-11)
+
+
+### Features
+
+* **docs:** add a contributing section and source the comparison ([#33](https://github.com/kirchDev/laravel-go-pbac/issues/33)) ([cee32a1](https://github.com/kirchDev/laravel-go-pbac/commit/cee32a10a6d67193162fbc51e5a4ffabce4ea229))
+
 ## [0.2.0](https://github.com/kirchDev/laravel-go-pbac/compare/v0.1.1...v0.2.0) (2026-12-11)
 
 
