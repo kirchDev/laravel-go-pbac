@@ -2,6 +2,8 @@
 
 Thanks for taking the time to contribute! 🛡️ This document covers what you need to get a PR landed.
 
+This page is the short version. How the code is laid out, how the website is built and how a release is made are in the [contributing docs](https://laravel-pbac.duxt.page/go/contributing).
+
 ## Code of Conduct
 
 This project follows the [Contributor Covenant Code of Conduct](CODE_OF_CONDUCT.md). By participating, you agree to uphold it.
@@ -48,7 +50,7 @@ Husky runs lint-staged on every commit — don't `--no-verify` unless the mainta
 
 ## Releases
 
-release-please on `main` turns `feat:`/`fix:` commits into a release PR; merging it tags the release, and the Go module proxy serves the module from that tag.
+release-please on `main` turns `feat:`/`fix:` commits into a release PR; merging it tags the release, and the Go module proxy serves the module from that tag. See [Releases](https://laravel-pbac.duxt.page/go/contributing/releases).
 
 ## Agent instructions
 
