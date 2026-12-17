@@ -1,20 +1,107 @@
 # yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
-
-# The tag release-please cuts is the release: the Go module proxy serves the
-# module straight from it, so there is nothing to publish.
+# The versioned tag is how the Go module proxy resolves the release.
 name: Release
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
+
+concurrency:
+  group: release-main
+  queue: max
+  cancel-in-progress: false
 
 jobs:
-  release-please:
-    name: Release Please
+  release:
+    name: Prepare or publish release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
-      contents: write
-      pull-requests: write
-    uses: kirchDev/workflows/.github/workflows/_release-please.yml@debf50d0adad4eddb0cfa9097cb68f7d3bdfa650 # v0.23.0
-    secrets:
-      BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Identify the pull request merged at this push
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          # A queued or retried run must publish its own merge, even if main advanced.
+          for delay in 5 10 20 40 0; do
+            pulls=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" |
+              jq -c '[.[][] | select(.merged_at and .merge_commit_sha == env.GITHUB_SHA and .base.ref == "main")]')
+            if [[ "$pulls" != '[]' ]]; then
+              break
+            fi
+            sleep "$delay"
+          done
+          if [[ $(jq length <<< "$pulls") != 1 ]]; then
+            echo "::error::Expected one pull request merged at $GITHUB_SHA. Rerun the release workflow."
+            exit 1
+          fi
+          jq -r --arg repo "${GITHUB_REPOSITORY,,}" '
+            .[] | select(
+              ((.base.repo.full_name // "") | ascii_downcase) == $repo and
+              ((.head.repo.full_name // "") | ascii_downcase) == $repo and
+              .head.ref == "bumpthis/release/main"
+            ) | "pr=\(.number)"' <<< "$pulls" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.merge.outputs.pr != '' && github.sha || 'main' }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check that the previous version is published
+        if: steps.merge.outputs.pr == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          version=$(jq -er '.version' package.json)
+          tag="v$version"
+          if ! git merge-base --is-ancestor "refs/tags/$tag" HEAD; then
+            echo "::error::$tag is missing from main history. Verify the previous release before preparing another."
+            exit 1
+          fi
+          if ! gh release view "$tag" --json isDraft --jq '.isDraft' | grep -Fxq false; then
+            echo "::error::$tag is not published. Rerun the workflow for that release merge before preparing another."
+            exit 1
+          fi
+
+      - name: Fetch the Release App key
+        id: key
+        uses: bitwarden/sm-action@1238aae8fc64b212641190a9227c8a734ab1a793 # v3.0.1
+        with:
+          access_token: ${{ secrets.BWS_ACCESS_TOKEN }}
+          cloud_region: eu
+          set_env: false
+          secrets: |
+            3a3459f0-c986-4ff3-a36b-b4550012d41e > RELEASE_APP_PEM
+
+      - name: Mint a Release App token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: Iv23li3hNqtsZ8fDlwqH
+          private-key: ${{ steps.key.outputs.RELEASE_APP_PEM }}
+          permission-contents: write
+          permission-pull-requests: ${{ steps.merge.outputs.pr == '' && 'write' || 'read' }}
+
+      - name: Prepare the release pull request
+        if: steps.merge.outputs.pr == ''
+        uses: kirchDev/bumpthis@cafc688f4cbcf7c846bf9f1d3618b50c8e55f558 # bumpthis-v0.8.0
+        env:
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
+        with:
+          version: bumpthis-v0.8.0
+          command: release-pr --github-release-only --github-app-signing 287319172+kirchdev-release --project ${{ github.repository }} --target main --write
+
+      - name: Publish the merged release pull request
+        if: steps.merge.outputs.pr != ''
+        uses: kirchDev/bumpthis@cafc688f4cbcf7c846bf9f1d3618b50c8e55f558 # bumpthis-v0.8.0
+        env:
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
+        with:
+          version: bumpthis-v0.8.0
+          command: release --github-release-only --github-app-signing 287319172+kirchdev-release --project ${{ github.repository }} --target main --pr ${{ steps.merge.outputs.pr }} --write

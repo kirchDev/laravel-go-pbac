@@ -14,6 +14,10 @@ const (
 	ReasonPermissionNotFound       = "pbac.permission_not_found"
 	ReasonPolicyAllowed            = "pbac.policy_allowed"
 	ReasonPolicyDenied             = "pbac.policy_denied"
+	ReasonActorNotModel            = "pbac.actor_not_model"
+	ReasonActorResolutionFailed    = "pbac.actor_resolution_failed"
+	ReasonContextResolutionFailed  = "pbac.context_resolution_failed"
+	ReasonConnectionMismatch       = "pbac.connection_mismatch"
 )
 
 // Decision is the outcome of a PBAC check, with the reason and the steps that

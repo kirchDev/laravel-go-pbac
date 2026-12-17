@@ -300,11 +300,11 @@ func TestAChangeLocksItsHolderAndNotTheHoldersRow(t *testing.T) {
 
 	check(t, pbac.AssignRoleIn(ctx, pbac.Global(), &User{ID: 1}, editor))
 	check(t, pbac.SyncRolesIn(ctx, pbac.Global(), &User{ID: 1}, editor))
-	check(t, pbac.AssignRoleIn(ctx, pbac.Global(), &pbac.Target{Type: "team_member", Key: pbac.TextKey("a b")}, editor))
+	check(t, pbac.AssignRoleIn(ctx, pbac.Global(), &pbac.Target{Type: "team_member", Key: pbac.TextKey("1")}, editor))
 
 	// The lowercase hex SHA-256 of the morph type, one NUL byte and the key as text.
 	client.AssertDatabaseHas("pbac_assignment_locks", db.Values{"holder": "0a57baf8f06db1496cc56e6a5443d4d34975dc8b8456c4091b8ce45eeb2d6e47"})
-	client.AssertDatabaseHas("pbac_assignment_locks", db.Values{"holder": "757bef5729184da77cb89e7ea0fa46559417726aaf1a31d83ed119c285692545"})
+	client.AssertDatabaseHas("pbac_assignment_locks", db.Values{"holder": "ed3ce95a78918fc9c1741cd8fa40814425c9124a31b71530045bb5911c3ef739"})
 	client.AssertDatabaseCount("pbac_assignment_locks", 2)
 }
 

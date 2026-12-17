@@ -60,12 +60,13 @@ type policyLoad struct {
 }
 
 func (p *PBAC) enabledPolicies(ctx context.Context) ([]enabledPolicy, error) {
+	ctx = p.storage(ctx)
 	if db.InTransaction(ctx) {
 		return p.loadEnabledPolicies(ctx)
 	}
 
 	s := storeOf(ctx)
-	connection := db.From(ctx).Pool()
+	connection := db.From(db.Writer(ctx)).Pool()
 	s.mu.Lock()
 	if load, ok := s.policies[connection]; ok {
 		s.mu.Unlock()
@@ -121,23 +122,17 @@ func (p *PBAC) loadEnabledPolicies(ctx context.Context) ([]enabledPolicy, error)
 	return entries, nil
 }
 
-func (p *PBAC) inspectPolicies(ctx context.Context, actor any, ability string, target *Target, counting []Target) *Decision {
-	entries, err := p.enabledPolicies(ctx)
-	if err != nil {
-		return policyLoadFailed()
-	}
-	if len(entries) == 0 {
-		return nil
-	}
-
-	permission, err := p.findPermission(ctx, ability)
-	if err != nil {
-		return policyLoadFailed()
-	}
+func (entry enabledPolicy) appliesTo(actor any, permission *Permission) bool {
 	audience := PolicyUsers
 	if actor == nil {
 		audience = PolicyGuests
 	}
+
+	return (entry.Audience == PolicyAll || entry.Audience == audience) &&
+		(entry.AllPermissions || permission != nil && entry.permissions[permission.ID.String()])
+}
+
+func (p *PBAC) inspectPolicies(ctx context.Context, entries []enabledPolicy, permission *Permission, actor any, ability string, target *Target, counting []Target) *Decision {
 	var record any
 	if target != nil {
 		record = target.record
@@ -146,10 +141,7 @@ func (p *PBAC) inspectPolicies(ctx context.Context, actor any, ability string, t
 	var allowed *enabledPolicy
 	for i := range entries {
 		entry := &entries[i]
-		if entry.Audience != PolicyAll && entry.Audience != audience {
-			continue
-		}
-		if !entry.AllPermissions && (permission == nil || !entry.permissions[permission.ID.String()]) {
+		if !entry.appliesTo(actor, permission) {
 			continue
 		}
 		matches, canAllow := entry.matchContext(activeContexts(ctx), target, counting)
@@ -196,14 +188,14 @@ func (entry enabledPolicy) matchContext(active []Target, record *Target, countin
 		return candidate.Type == *entry.ContextType && candidate.Key.String() == *entry.ContextID
 	}
 	activeHere := slices.ContainsFunc(active, same)
-	recordIsContext := record != nil && same(*record)
+	recordIsContext := record != nil && record.identified() && same(*record)
 	if record != nil && record.declared != nil {
 		named := slices.ContainsFunc(record.declared.contexts, same)
 
 		return activeHere || named || recordIsContext, slices.ContainsFunc(counting, same)
 	}
 
-	return activeHere || recordIsContext, activeHere && (record == nil || record.Type != *entry.ContextType || recordIsContext)
+	return activeHere || recordIsContext, activeHere && (record == nil || !record.identified() || record.Type != *entry.ContextType || recordIsContext)
 }
 
 func runAccessPolicy(policy AccessPolicy, ctx context.Context, actor any, ability string, record any) (result PolicyResult) {

@@ -23,6 +23,7 @@ type store struct {
 	permissions map[lookupKey]*Permission
 	decisions   map[lookupKey]*Decision
 	policies    map[*sql.DB]*policyLoad
+	textUUIDs   map[*sql.DB]bool
 	last        *Decision
 	revision    uint64
 }
@@ -34,6 +35,7 @@ var unitStore = laravel.Once(func(context.Context) (*store, error) {
 		permissions: map[lookupKey]*Permission{},
 		decisions:   map[lookupKey]*Decision{},
 		policies:    map[*sql.DB]*policyLoad{},
+		textUUIDs:   map[*sql.DB]bool{},
 	}, nil
 })
 

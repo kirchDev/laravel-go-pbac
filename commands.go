@@ -6,6 +6,7 @@ import (
 
 	laravel "go.laravel.com"
 	"go.laravel.com/console"
+	"go.laravel.com/db"
 )
 
 // roleCommand is what pbac:role:assign and pbac:role:revoke share: the
@@ -79,7 +80,7 @@ func (c *roleCommand) change(
 	if morph == "" {
 		morph = cfg.DefaultMorph
 	}
-	actor := Target{Type: morph, Key: parseKey(identifier, cfg.Keys.ModelMorph)}
+	actor := Target{Type: morph, Key: TextKey(identifier)}
 
 	role := Named(name)
 	if c.onlyFor != nil {
@@ -109,7 +110,7 @@ func (c *roleCommand) place() (Place, error) {
 // render prints the model's roles as they stand after the change, the
 // verification a bootstrap call needs without a separate list command.
 func (c *roleCommand) render(ctx context.Context, out *console.Console, actor Target) error {
-	roles, err := c.pbac.roleList(ctx, actor)
+	roles, err := c.pbac.roleList(db.Writer(c.pbac.storage(ctx)), actor)
 	if err != nil {
 		return err
 	}

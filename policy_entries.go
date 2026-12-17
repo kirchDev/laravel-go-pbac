@@ -41,6 +41,7 @@ func ReplacePolicyEntry(ctx context.Context, id Key, settings PolicySettings) er
 }
 
 func (p *PBAC) savePolicyEntry(ctx context.Context, id Key, settings PolicySettings) (Key, error) {
+	ctx = p.storage(ctx)
 	if p.registeredPolicy(settings.Name) == nil {
 		return Key{}, &InvalidPolicyEntryError{Reason: "Unregistered access policy [" + settings.Name + "]."}
 	}
@@ -152,6 +153,7 @@ func DeletePolicyEntry(ctx context.Context, id Key) error {
 }
 
 func (p *PBAC) changePolicyEntry(ctx context.Context, id Key, change func(context.Context, *db.Query, Key) error) error {
+	ctx = p.storage(ctx)
 	id, err := p.policyID(id.String())
 	if err != nil {
 		return err

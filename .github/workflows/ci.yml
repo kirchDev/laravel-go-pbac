@@ -24,11 +24,11 @@ permissions:
 jobs:
   check:
     name: CI
-    uses: kirchDev/workflows/.github/workflows/_ci-check.yml@debf50d0adad4eddb0cfa9097cb68f7d3bdfa650 # v0.23.0
+    uses: kirchDev/workflows/.github/workflows/_ci-check.yml@ac1150c23ab228030b3e7c698112fafcf81c5b3d # v0.24.0
 
   go:
     name: Go
-    uses: kirchDev/workflows/.github/workflows/_ci-go.yml@debf50d0adad4eddb0cfa9097cb68f7d3bdfa650 # v0.23.0
+    uses: kirchDev/workflows/.github/workflows/_ci-go.yml@ac1150c23ab228030b3e7c698112fafcf81c5b3d # v0.24.0
     with:
       # The acceptance suite drives a Terraform provider; this module has none.
       acceptance-tests: false

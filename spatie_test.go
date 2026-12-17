@@ -474,14 +474,40 @@ func ignoringCase() laraveltest.Option {
 	})
 }
 
-// spellings seeds roles and direct permissions whose names differ in case
-// only, each with grants of its own.
-var spellings = map[string]struct {
-	teams bool
-	seed  func(t *testing.T, ctx context.Context)
+type spellingFixture struct {
+	teams       bool
+	uuidHolders bool
+	seed        func(t *testing.T, ctx context.Context)
 	// want is the conflict where the PBAC roles ignore case, in lower case.
 	want string
-}{
+}
+
+func (fixture spellingFixture) app(t *testing.T, with ...laraveltest.Option) *laraveltest.Client {
+	t.Helper()
+	if fixture.uuidHolders {
+		with = append(with, withConfig(func(cfg *pbac.Config) {
+			cfg.Tables = pbacTables()
+			cfg.Keys.ModelMorph = pbac.KeyUUID
+		}))
+	}
+	client := spatieApp(t, with...)
+	ctx := client.Context()
+	switch {
+	case fixture.uuidHolders:
+		seedPermissions(t, ctx)
+	case fixture.teams:
+		seedTeams(t, ctx)
+	default:
+		seedSpatie(t, ctx)
+	}
+	fixture.seed(t, ctx)
+
+	return client
+}
+
+// spellings seeds roles and direct permissions whose names differ in case
+// only, each with grants of its own.
+var spellings = map[string]spellingFixture{
 	"a team's own role and the global role held in the team": {
 		teams: true,
 		seed: func(t *testing.T, ctx context.Context) {
@@ -499,13 +525,15 @@ var spellings = map[string]struct {
 		want: "conflicting roles: editor",
 	},
 	"the roles for the direct permissions of two models": {
+		uuidHolders: true,
 		seed: func(t *testing.T, ctx context.Context) {
+			const key = "0190c3e2-7b3a-7cc0-8f00-0000000000ab"
 			check(t, db.Table("model_has_permissions").Insert(ctx,
-				db.Values{"permission_id": 1, "model_type": "user", "model_id": "ab"},
-				db.Values{"permission_id": 3, "model_type": "user", "model_id": "AB"},
+				db.Values{"permission_id": 1, "model_type": "user", "model_id": key},
+				db.Values{"permission_id": 3, "model_type": "user", "model_id": strings.ToUpper(key)},
 			))
 		},
-		want: "conflicting roles: user:ab",
+		want: "conflicting roles: user:0190c3e2-7b3a-7cc0-8f00-0000000000ab",
 	},
 	"a source role and the role for a model's direct permissions": {
 		seed: func(t *testing.T, ctx context.Context) {
@@ -530,14 +558,8 @@ func TestNamesTheDestinationHoldsEqualAreOneRole(t *testing.T) {
 	for name, tc := range spellings {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			client := spatieApp(t, ignoringCase())
+			client := tc.app(t, ignoringCase())
 			ctx := client.Context()
-			if tc.teams {
-				seedTeams(t, ctx)
-			} else {
-				seedSpatie(t, ctx)
-			}
-			tc.seed(t, ctx)
 
 			_, err := pbac.MigrateFromSpatie(ctx, spellingOptions(tc.teams))
 
@@ -557,13 +579,7 @@ func TestNamesTheDestinationTellsApartStayApart(t *testing.T) {
 	for name, tc := range spellings {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			ctx := spatieApp(t).Context()
-			if tc.teams {
-				seedTeams(t, ctx)
-			} else {
-				seedSpatie(t, ctx)
-			}
-			tc.seed(t, ctx)
+			ctx := tc.app(t).Context()
 			before := must(db.Table("pbac_roles").Count(ctx))
 
 			if _, err := pbac.MigrateFromSpatie(ctx, spellingOptions(tc.teams)); err != nil {

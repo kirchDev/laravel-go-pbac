@@ -1,8 +1,6 @@
 # Contributing to laravel-go-pbac
 
-Thanks for taking the time to contribute! 🛡️ This document covers what you need to get a PR landed.
-
-This page is the short version. How the code is laid out, how the website is built and how a release is made are in the [contributing docs](https://laravel-pbac.duxt.page/go/contributing).
+This page is the short version. How the code is laid out, how the website is built and how a release is made are in the [contributing docs](https://laravel-pbac.duxt.page/go/contributing/development).
 
 ## Code of Conduct
 
@@ -38,8 +36,8 @@ It is made of `go test ./...`, `gofmt -s -l .` (must print nothing), `go vet ./.
 
 ## Branching & PRs
 
-1. Branch off `dev` and target `dev`; `main` only receives promotions.
-2. Conventional Commits, enforced by commitlint. Breaking changes: `feat!:` or a `BREAKING CHANGE:` footer.
+1. Branch off `dev` and target `dev`. Promotion and release PRs target `main`.
+2. Sign commits and use Conventional Commits. If signing fails, stop and report it. Mark breaking changes with `feat!:` or a `BREAKING CHANGE:` footer.
 3. One concern per PR.
 4. Code changes need tests: a regression test for a fix, the happy path plus an edge case for a feature.
 5. Changing a default means updating the README, the `Config` docs and, where it applies, the migration.
@@ -48,9 +46,11 @@ It is made of `go test ./...`, `gofmt -s -l .` (must print nothing), `go vet ./.
 
 Husky runs lint-staged on every commit — don't `--no-verify` unless the maintainer asks.
 
+Every `Partly` cell on a comparison page needs a short hover note that explains what is missing or when the feature works. Check the project's documentation or code for each rating. See the [comparison page rules](https://laravel-pbac.duxt.page/go/contributing/website#comparison-pages).
+
 ## Releases
 
-release-please on `main` turns `feat:`/`fix:` commits into a release PR; merging it tags the release, and the Go module proxy serves the module from that tag. See [Releases](https://laravel-pbac.duxt.page/go/contributing/releases).
+Promote `dev` to `main` with a merge commit. The Release workflow uses bumpthis to prepare a signed release PR. Merge that PR to publish the tag and GitHub release. See [Releases](https://laravel-pbac.duxt.page/go/contributing/releases).
 
 ## Agent instructions
 

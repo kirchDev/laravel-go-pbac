@@ -1,11 +1,13 @@
 package pbac
 
 import (
+	"cmp"
 	"context"
 	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"go.laravel.com/auth"
 	"go.laravel.com/config"
@@ -27,13 +29,7 @@ import (
 // of a context counts only if the record names that context too.
 func Inspect[A any](ctx context.Context, actor *A, ability string, target ...Target) (*Decision, error) {
 	p := From(ctx)
-	if actor == nil {
-		return p.inspect(ctx, nil, nil, ability, first(target))
-	}
-	identity := actorOf(actor)
-	identity.record = actor
-
-	return p.inspect(ctx, actor, &identity, ability, first(target))
+	return p.inspect(ctx, directActor(actor), nil, ability, first(target), p.authorizationReads(ctx, ability))
 }
 
 // Allows reports whether actor may use ability, for every model or on
@@ -84,7 +80,9 @@ func GuestAbility[U any](ability string, target ...Target) auth.GuestAbility[U] 
 // The fallback receives a nil actor when the guest's ability is undecided.
 func GuestAbilityOr[U any](ability string, fallback auth.GuestAbility[U], target ...Target) auth.GuestAbility[U] {
 	return func(ctx context.Context, user *U) error {
-		decision, err := Inspect(ctx, user, ability, target...)
+		p := From(ctx)
+		actor, resolutionErr := resolveActor(ctx, user)
+		decision, err := p.inspect(ctx, actor, resolutionErr, ability, first(target), p.authorizationReads(ctx, ability))
 		if err != nil {
 			return err
 		}
@@ -123,93 +121,181 @@ func TraceRedacted(ctx context.Context) bool {
 	return app.Env == config.Production && !app.Debug
 }
 
-func (p *PBAC) inspect(ctx context.Context, original any, actor *Target, ability string, target *Target) (*Decision, error) {
+type authorizationReads struct {
+	permission func() (*Permission, error)
+	policies   func() ([]enabledPolicy, error)
+	batch      func() (grantsByTarget, error)
+}
+
+func (p *PBAC) authorizationReads(ctx context.Context, ability string) authorizationReads {
+	return authorizationReads{
+		permission: sync.OnceValues(func() (*Permission, error) { return p.findPermission(ctx, ability) }),
+		policies:   sync.OnceValues(func() ([]enabledPolicy, error) { return p.enabledPolicies(ctx) }),
+	}
+}
+
+func (p *PBAC) inspect(ctx context.Context, actor *Target, actorErr error, ability string, target *Target, reads authorizationReads) (*Decision, error) {
+	storage := p.storage(ctx)
+	transaction := db.InTransaction(storage)
 	s := storeOf(ctx)
 	redacted := TraceRedacted(ctx)
-	finish := func(decision *Decision) {
-		s.remember(decision)
-		p.log(ctx, actor, ability, decision)
-	}
-	contexts, err := countingContexts(ctx, target)
-	if err != nil {
-		decision := policyLoadFailed().withRedaction(redacted)
-		finish(decision)
-
-		return decision, nil
-	}
-	if decision := p.inspectPolicies(ctx, original, ability, target, contexts); decision != nil {
-		decision = decision.withRedaction(redacted)
-		finish(decision)
+	finish := func(decision *Decision, fresh bool) (*Decision, error) {
+		if decision != nil {
+			decision = decision.withRedaction(redacted)
+		}
+		if !transaction {
+			s.remember(decision)
+		}
+		if fresh {
+			p.log(ctx, actor, ability, decision)
+		}
 
 		return decision, nil
 	}
 
-	// Inside a transaction a remembered decision may predate a write the
-	// transaction has made, and a fresh one may rest on a write it is about to
-	// undo, so nothing is answered from memory and nothing is remembered.
-	remember := !db.InTransaction(ctx)
+	var original any
+	if actor != nil {
+		original = actor.record
+		if original == nil {
+			original = actor
+		}
+	}
+	if target != nil {
+		target = target.resolveContexts()
+	}
+	contexts, contextErr := countingContexts(ctx, target)
+	switch {
+	case actorErr != nil:
+		return finish(p.failedDecision(ctx, reads, &Target{}, target, contexts, ReasonActorResolutionFailed, contextErr != nil), true)
+	case actor != nil && !p.holderMatches(storage, *actor):
+		return finish(p.failedDecision(ctx, reads, original, target, contexts, ReasonConnectionMismatch, contextErr != nil), true)
+	case contextErr != nil:
+		decision := p.failedDecision(ctx, reads, original, target, contexts, ReasonContextResolutionFailed, true)
+		if decision == nil && actor != nil && actor.Type == "" {
+			decision = denial(ReasonActorNotModel)
+		}
+
+		return finish(decision, true)
+	}
+
+	// A batch reuses its reads locally. A transaction can see changes that
+	// are still uncommitted, so its decisions never enter the request cache.
+	remember := reads.batch == nil && !transaction
 	var key lookupKey
+	var cached *Decision
+	var hit bool
 	var revision uint64
 	if remember {
-		key = lookupKey{db.From(ctx).Pool(), cacheKey(ctx, actor, ability, target)}
-		decision, ok, readAt := s.decision(key)
-		if ok {
-			if decision != nil {
-				decision = decision.withRedaction(redacted)
-			}
-			s.remember(decision)
-
-			return decision, nil
-		}
-		revision = readAt
+		key = lookupKey{db.From(db.Writer(storage)).Pool(), cacheKey(ctx, actor, ability, target)}
+		cached, hit, revision = s.decision(key)
 	}
 
-	decision, dynamic, err := p.decide(ctx, actor, ability, target, contexts)
+	policies, err := reads.policies()
+	if err != nil {
+		return finish(policyLoadFailed(), true)
+	}
+	if len(policies) > 0 {
+		permission, err := reads.permission()
+		if err != nil {
+			return finish(policyLoadFailed(), true)
+		}
+		if decision := p.inspectPolicies(ctx, policies, permission, original, ability, target, contexts); decision != nil {
+			return finish(decision, true)
+		}
+	}
+	if hit {
+		return finish(cached, false)
+	}
+	if actor != nil && actor.Type == "" {
+		return finish(denial(ReasonActorNotModel), true)
+	}
+
+	permission, err := reads.permission()
+	if err != nil {
+		return nil, err
+	}
+	decision, dynamic, err := p.decide(ctx, storage, actor, ability, permission, target, contexts, reads.batch)
 	if err != nil {
 		return nil, err
 	}
 	if decision != nil {
-		decision.trace.redacted = redacted
+		decision = decision.withRedaction(redacted)
 	}
 	if remember && !dynamic {
 		s.rememberDecision(key, decision, revision)
 	}
-	finish(decision)
 
-	return decision, nil
+	return finish(decision, true)
 }
 
-// countingContexts returns the contexts whose roles count in a check on
-// target: the active ones, and of those only the ones a record names when it
-// names its contexts.
+// A failed resolution still lets the application decide an unknown ability
+// when PBAC can establish that no all-permissions policy can protect it.
+func (p *PBAC) failedDecision(ctx context.Context, reads authorizationReads, actor any, target *Target, counting []Target, reason string, scopeFailed bool) *Decision {
+	if p.config.ManageExistingPermissionsOnly {
+		permission, permissionErr := reads.permission()
+		policies, policyErr := reads.policies()
+		if permissionErr == nil && policyErr == nil && permission == nil {
+			protected := slices.ContainsFunc(policies, func(entry enabledPolicy) bool {
+				matches, _ := entry.matchContext(activeContexts(ctx), target, counting)
+				return entry.appliesTo(actor, nil) && (scopeFailed || matches)
+			})
+			if !protected {
+				return nil
+			}
+		}
+	}
+	return denial(reason)
+}
+
+func denial(reason string) *Decision {
+	var trace Trace
+	trace.add(strings.TrimPrefix(reason, "pbac."))
+
+	return &Decision{reason: reason, trace: trace}
+}
+
+// countingContexts intersects a record's declared contexts with the active
+// set. A record with no declaration can use a same-morph active context only
+// when the record is that context.
 func countingContexts(ctx context.Context, target *Target) ([]Target, error) {
 	active := activeContexts(ctx)
-	if target == nil || target.declared == nil {
+	if target == nil {
 		return active, nil
+	}
+	if target.declared == nil {
+		if !target.identified() {
+			return active, nil
+		}
+		_, sameType := slices.BinarySearchFunc(active, target.Type, func(c Target, typ string) int {
+			return cmp.Compare(c.Type, typ)
+		})
+		if !sameType {
+			return active, nil
+		}
+
+		counting := make([]Target, 0, len(active))
+		for _, c := range active {
+			if c.Type != target.Type || c.identity() == target.identity() {
+				counting = append(counting, c)
+			}
+		}
+
+		return counting, nil
 	}
 	if target.declared.err != nil {
 		return nil, target.declared.err
 	}
-
-	var counting []Target
-	for _, c := range active {
-		if slices.ContainsFunc(target.declared.contexts, func(named Target) bool {
-			return named.Type == c.Type && named.Key.String() == c.Key.String()
-		}) {
-			counting = append(counting, c)
+	counting := make([]Target, 0, len(target.declared.contexts))
+	for _, scope := range target.declared.contexts {
+		if i, ok := slices.BinarySearchFunc(active, scope, compareTargets); ok {
+			counting = append(counting, active[i])
 		}
 	}
-
 	return counting, nil
 }
 
-func (p *PBAC) decide(ctx context.Context, actor *Target, ability string, target *Target, contexts []Target) (*Decision, bool, error) {
+func (p *PBAC) decide(ctx, storage context.Context, actor *Target, ability string, permission *Permission, target *Target, contexts []Target, batch func() (grantsByTarget, error)) (*Decision, bool, error) {
 	var trace Trace
-
-	permission, err := p.findPermission(ctx, ability)
-	if err != nil {
-		return nil, false, err
-	}
 	if permission == nil {
 		trace.add("permission_not_managed", Field{"ability", ability})
 		if p.config.ManageExistingPermissionsOnly {
@@ -222,10 +308,25 @@ func (p *PBAC) decide(ctx context.Context, actor *Target, ability string, target
 	var role *roleAssignment
 	var dynamic bool
 	if actor != nil {
-		role, dynamic, err = p.grantingRole(ctx, *actor, *permission, target, contexts)
+		var grants grantsByTarget
+		var err error
+		if batch != nil {
+			grants, err = batch()
+		} else {
+			var rows []roleAssignment
+			rows, dynamic, err = p.grantsFor(storage, *actor, *permission, contexts, false, target, true)
+			dynamic = dynamic || slices.ContainsFunc(rows, func(row roleAssignment) bool { return row.Condition != nil })
+			grants = indexGrants(rows)
+		}
 		if err != nil {
 			return nil, dynamic, err
 		}
+		if actor.record == nil {
+			copied := *actor
+			copied.record = actor
+			actor = &copied
+		}
+		role = p.grantingRole(ctx, grants, *actor, *permission, target, contexts)
 	}
 	if role != nil {
 		// The context says where the access came from; both fields are empty
@@ -243,7 +344,7 @@ func (p *PBAC) decide(ctx context.Context, actor *Target, ability string, target
 		}
 		trace.add("role_permission_grant", fields...)
 	}
-	trace.add("role_permission_query", Field{"allowed", role != nil}, Field{"targeted", target != nil})
+	trace.add("role_permission_query", Field{"allowed", role != nil}, Field{"targeted", target != nil && target.identified()})
 
 	if role != nil {
 		trace.add("role_permission_allowed")
@@ -282,6 +383,7 @@ func cacheKey(ctx context.Context, actor *Target, ability string, target *Target
 	} else {
 		part(actor.Type)
 		part(actor.Key.String())
+		part(strconv.FormatBool(actor.identified()))
 	}
 	part(ability)
 	set(activeContexts(ctx))
@@ -291,10 +393,12 @@ func cacheKey(ctx context.Context, actor *Target, ability string, target *Target
 	case target.declared == nil:
 		part(target.Type)
 		part(target.Key.String())
+		part(strconv.FormatBool(target.identified()))
 		key.WriteByte('*')
 	default:
 		part(target.Type)
 		part(target.Key.String())
+		part(strconv.FormatBool(target.identified()))
 		set(target.declared.contexts)
 	}
 
