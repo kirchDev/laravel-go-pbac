@@ -1,5 +1,11 @@
 # Changelog
 
+# 0.4.0 (2026-12-17)
+
+## ⚠ BREAKING CHANGES
+
+- add record access discovery and tighten authorization (#36, [8f66bdb](https://github.com/kirchdev/laravel-go-pbac/commit/8f66bdb915f092fb1d2cc60849a8a8250176e922))
+
 ## [0.3.0](https://github.com/kirchDev/laravel-go-pbac/compare/v0.2.0...v0.3.0) (2026-12-11)
 
 
