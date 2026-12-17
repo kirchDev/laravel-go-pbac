@@ -15,7 +15,9 @@ import (
 
 func inheritanceApp(t *testing.T) *laraveltest.Client {
 	t.Helper()
-	client := newApp(t, laraveltest.OptionFunc(func(_ testing.TB, options *laravel.Options) {
+	client := newApp(t, withConfig(func(cfg *pbac.Config) {
+		cfg.InheritanceHolders = []string{"team"}
+	}), laraveltest.OptionFunc(func(_ testing.TB, options *laravel.Options) {
 		options.Morphs = []any{Team{}}
 	}))
 	check(t, schema.Create(client.Context(), "teams", func(table *schema.Blueprint) {
@@ -84,6 +86,7 @@ func TestInheritanceUsesRegisteredMorphsAndConfiguredKeys(t *testing.T) {
 	t.Parallel()
 	ctx := newApp(t, withConfig(func(cfg *pbac.Config) {
 		cfg.Keys.Primary, cfg.Keys.ModelMorph = pbac.KeyULID, pbac.KeyUUID
+		cfg.InheritanceHolders = []string{"group"}
 		cfg.Columns.RolePivotKey, cfg.Columns.ModelMorphKey = "assigned_role", "subject_key"
 	}), laraveltest.OptionFunc(func(_ testing.TB, options *laravel.Options) {
 		options.Morphs = []any{&workingGroup{}}

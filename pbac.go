@@ -12,8 +12,10 @@ package pbac
 import (
 	"context"
 	"maps"
+	"slices"
 
 	laravel "go.laravel.com"
+	"go.laravel.com/db"
 
 	"github.com/kirchDev/laravel-go-pbac/migrations"
 )
@@ -42,8 +44,14 @@ func (p *PBAC) Register(app *laravel.Registrar) error {
 	if err := cfg.validate(); err != nil {
 		return err
 	}
+	if cfg.Connection != "" {
+		if _, ok := app.Config().Database.Connections[cfg.Connection]; !ok {
+			return &ConfigError{Setting: "Connection", Reason: "no Laravel database connection named " + cfg.Connection}
+		}
+	}
 	cfg.Policies = maps.Clone(cfg.Policies)
 	cfg.Conditions = maps.Clone(cfg.Conditions)
+	cfg.InheritanceHolders = slices.Clone(cfg.InheritanceHolders)
 	p.config = cfg
 
 	app.Services(p)
@@ -67,6 +75,7 @@ func (p *PBAC) Config() Config {
 	cfg := p.config
 	cfg.Policies = maps.Clone(cfg.Policies)
 	cfg.Conditions = maps.Clone(cfg.Conditions)
+	cfg.InheritanceHolders = slices.Clone(cfg.InheritanceHolders)
 
 	return cfg
 }
@@ -75,4 +84,14 @@ func (p *PBAC) Config() Config {
 // and queries use.
 func (p *PBAC) Schema() migrations.Schema {
 	return p.config.Schema
+}
+
+// storage keeps a transaction on the selected database when the caller
+// already opened one there.
+func (p *PBAC) storage(ctx context.Context) context.Context {
+	if p.config.Connection == "" {
+		return ctx
+	}
+	conn := db.From(db.Connection(ctx, p.config.Connection))
+	return conn.Within(ctx).Context(ctx)
 }

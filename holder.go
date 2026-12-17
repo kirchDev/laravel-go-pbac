@@ -21,6 +21,9 @@ import (
 
 // actorOf identifies m: as itself when it is a *Target, else by [TargetOf].
 func actorOf[T any](m *T) Target {
+	if m == nil {
+		return Target{}
+	}
 	if target, ok := any(m).(*Target); ok {
 		return *target
 	}
@@ -98,6 +101,10 @@ func PermissionNames[T any](ctx context.Context, m *T) ([]string, error) {
 }
 
 func (p *PBAC) hasRole(ctx context.Context, place Place, actor Target, ref RoleRef) (bool, error) {
+	ctx = db.Writer(p.storage(ctx))
+	if !p.usableHolder(ctx, actor) {
+		return false, nil
+	}
 	role, err := p.resolve(ctx, place, ref)
 	if isLookupFailure(err) {
 		return false, nil
@@ -105,11 +112,11 @@ func (p *PBAC) hasRole(ctx context.Context, place Place, actor Target, ref RoleR
 	if err != nil {
 		return false, err
 	}
-
-	if place.global {
-		return p.assignment(actor).WhereEq(p.config.Columns.RolePivotKey, role.ID.bind()).Exists(ctx)
+	rows, err := selectAssignments(ctx, p.effectiveRoles(actor, !place.global).WhereEq("roles.id", role.ID.bind()))
+	if err != nil {
+		return false, err
 	}
-	assignments, _, err := liveAssignments(ctx, p.effectiveRoles(actor, []Target{place.context}).WhereEq("roles.id", role.ID.bind()))
+	assignments, _, err := p.liveAssignments(ctx, rows)
 
 	return len(assignments) > 0, err
 }
@@ -137,6 +144,13 @@ func changeRoles(
 	}
 
 	p := From(ctx)
+	ctx = p.storage(ctx)
+	if !p.holderMatches(ctx, actor) {
+		return &InvalidContextError{Reason: "the role holder must use the PBAC connection"}
+	}
+	if err := validateMorph(ctx, actor, p.config.Keys.ModelMorph, "holder"); err != nil {
+		return err
+	}
 	defer ForgetCached(ctx)
 
 	return db.Transaction(ctx, func(ctx context.Context) error {
@@ -203,7 +217,7 @@ func (p *PBAC) resolveLimit(ctx context.Context, place Place, actor Target, ref 
 		return Key{}, &InvalidRoleLimitError{Reason: "global roles cannot have an inheritance limit"}
 	}
 	if ref != nil {
-		name, key := ref.roleRef()
+		name, key, _ := ref.roleRef()
 		if name != "" || !key.IsZero() {
 			holder := In(&actor)
 			if err := holder.valid(); err != nil {
@@ -236,13 +250,19 @@ func (p *PBAC) assign(ctx context.Context, _ Place, actor Target, keys []assignm
 	for i, key := range keys {
 		values[i] = key.Role.bind()
 	}
-	held, err := p.assignment(actor).WhereIn(role, values).
-		Select(role+" as role_key", assignmentLimit).Get[assignmentKey](ctx)
+	held, err := p.assignmentKeys(ctx, p.assignment(actor).WhereIn(role, values))
 	if err != nil {
 		return err
 	}
 
 	return p.insertAssignments(ctx, actor, keys, held)
+}
+
+func (p *PBAC) assignmentKeys(ctx context.Context, query *db.Query) ([]assignmentKey, error) {
+	// A locking read sees the last replacement even in an older MySQL snapshot.
+	return query.LockForUpdate().
+		Select(p.config.Columns.RolePivotKey+" as role_key", assignmentLimit).
+		Get[assignmentKey](ctx)
 }
 
 func (p *PBAC) insertAssignments(ctx context.Context, actor Target, keys, held []assignmentKey) error {
@@ -293,10 +313,21 @@ func (p *PBAC) remove(ctx context.Context, _ Place, actor Target, keys []assignm
 }
 
 func (p *PBAC) sync(ctx context.Context, place Place, actor Target, keys []assignmentKey) error {
+	role := p.config.Columns.RolePivotKey
 	inContext := inPlace(db.Table(p.config.Tables.Roles).Select("id"), place, "")
-	if _, err := p.assignment(actor).WhereIn(p.config.Columns.RolePivotKey, inContext).Delete(ctx); err != nil {
+	held, err := p.assignmentKeys(ctx, p.assignment(actor).WhereIn(role, inContext))
+	if err != nil {
 		return err
 	}
+	for _, current := range held {
+		if slices.Contains(keys, current) {
+			continue
+		}
+		query := matching(p.assignment(actor), db.Values{role: current.Role.bind(), assignmentLimit: current.Limit.bind()})
+		if _, err := query.Delete(ctx); err != nil {
+			return err
+		}
+	}
 
-	return p.insertAssignments(ctx, actor, keys, nil)
+	return p.insertAssignments(ctx, actor, keys, held)
 }

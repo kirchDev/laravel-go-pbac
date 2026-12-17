@@ -25,6 +25,13 @@ type Config struct {
 	// reads.
 	migrations.Schema
 
+	// Connection selects a named Laravel database for PBAC storage. An empty
+	// name uses the connection selected by the caller's context.
+	Connection string
+	// InheritanceHolders lists registered morph names whose live rows can
+	// pass their contextual roles on to direct members.
+	InheritanceHolders []string
+
 	// Policies registers application access policies by their stored names.
 	Policies map[string]AccessPolicy
 	// Conditions registers the callbacks that named role grants can use.
@@ -92,6 +99,7 @@ func parseLevel(value string) (slog.Level, error) {
 func configFromEnv(env *config.Env) Config {
 	cfg := Config{
 		Schema:                        migrations.DefaultSchema(),
+		Connection:                    env.String("PBAC_CONNECTION", ""),
 		ManageExistingPermissionsOnly: env.Bool("PBAC_MANAGE_EXISTING_PERMISSIONS_ONLY", true),
 		FallbackToPolicies:            env.Bool("PBAC_FALLBACK_TO_POLICIES", true),
 		LogDecisions:                  env.Bool("PBAC_TRACE_LOG", false),

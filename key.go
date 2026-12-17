@@ -1,11 +1,15 @@
 package pbac
 
 import (
+	"context"
 	"database/sql/driver"
 	"fmt"
 	"reflect"
+	"regexp"
 	"strconv"
+	"strings"
 
+	"go.laravel.com/db"
 	"go.laravel.com/str"
 
 	"github.com/kirchDev/laravel-go-pbac/migrations"
@@ -64,6 +68,11 @@ func KeyOf(v any) (Key, error) {
 	case []byte:
 		return TextKey(string(v)), nil
 	case fmt.Stringer:
+		value := reflect.ValueOf(v)
+		if value.Kind() == reflect.Pointer && value.IsNil() {
+			return Key{}, nil
+		}
+
 		return TextKey(v.String()), nil
 	}
 
@@ -72,7 +81,14 @@ func KeyOf(v any) (Key, error) {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		return IntKey(value.Int()), nil
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return IntKey(int64(value.Uint())), nil // database keys fit in an int64
+		id := value.Uint()
+		if id > uint64(^uint64(0)>>1) {
+			return TextKey(strconv.FormatUint(id, 10)), nil
+		}
+
+		return IntKey(int64(id)), nil
+	case reflect.String:
+		return TextKey(value.String()), nil
 	case reflect.Pointer:
 		if value.IsNil() {
 			return Key{}, nil
@@ -95,15 +111,97 @@ func mustKey(v any) Key {
 	return key
 }
 
-// parseKey reads a key typed on the command line for a column of kind.
-func parseKey(text string, kind KeyType) Key {
-	if kind == KeyID {
-		if id, err := strconv.ParseInt(text, 10, 64); err == nil {
-			return IntKey(id)
+var (
+	uuidKey = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	ulidKey = regexp.MustCompile(`^[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25}$`)
+)
+
+func fitsMorphKey(ctx context.Context, key Key, kind KeyType) bool {
+	dialect := db.From(ctx).Dialect()
+	text := key.String()
+	switch kind {
+	case KeyUUID:
+		// Native UUID columns normalize the spelling on insertion.
+		if !uuidKey.MatchString(text) {
+			return false
 		}
+		if text == strings.ToLower(text) {
+			return true
+		}
+		switch dialect {
+		case db.Postgres:
+			return false
+		case db.MariaDB:
+			return mariaDBTextUUIDs(ctx)
+		default:
+			return true
+		}
+	case KeyULID:
+		return ulidKey.MatchString(text)
+	case KeyID:
+		bits := 63
+		if dialect == db.MySQL || dialect == db.MariaDB {
+			bits = 64
+		}
+		id, err := strconv.ParseUint(text, 10, bits)
+
+		return err == nil && strconv.FormatUint(id, 10) == text
+	default:
+		return false
+	}
+}
+
+func mariaDBTextUUIDs(ctx context.Context) bool {
+	ctx = db.Writer(ctx)
+	pool := db.From(ctx).Pool()
+	store := storeOf(ctx)
+	store.mu.Lock()
+	textUUID, known := store.textUUIDs[pool]
+	store.mu.Unlock()
+	if known {
+		return textUUID
 	}
 
-	return TextKey(text)
+	version, err := db.SelectOne[string](ctx, "SELECT VERSION()")
+	var major, minor int
+	_, parsed := fmt.Sscanf(strings.TrimPrefix(version, "5.5.5-"), "%d.%d", &major, &minor)
+	if err != nil || parsed != nil {
+		return false
+	}
+	textUUID = major < 10 || major == 10 && minor < 7
+	store.mu.Lock()
+	store.textUUIDs[pool] = textUUID
+	store.mu.Unlock()
+
+	return textUUID
+}
+
+// exactText compares text without the column's collation folding distinct
+// names or identities. Callers can also use an indexed equality predicate.
+func exactText(d db.Dialect, column string) string {
+	name := d.Quote(column)
+	switch d {
+	case db.MySQL, db.MariaDB:
+		return "CAST(" + name + " AS BINARY)"
+	case db.Postgres:
+		return name + ` COLLATE "C"`
+	default:
+		return name + " COLLATE BINARY"
+	}
+}
+
+// keyText compares the stored spelling even for a numeric or native UUID
+// column. Context IDs always store that spelling as text.
+func keyText(d db.Dialect, column string) string {
+	name := d.Quote(column)
+	switch d {
+	case db.MySQL, db.MariaDB:
+		return "CAST(CAST(" + name + " AS CHAR) AS BINARY)"
+	case db.Postgres:
+		return "CAST(" + name + ` AS TEXT) COLLATE "C"`
+	default:
+		return "CAST(" + name + " AS TEXT) COLLATE BINARY"
+	}
 }
 
 // generateKey returns a new primary key of kind, or the zero Key when the

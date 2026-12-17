@@ -43,6 +43,9 @@ type SpatieOptions struct {
 	// GuardPrefix prefixes role and permission names with "<guard>:", which
 	// keeps several guards apart in PBAC's schema, which has none.
 	GuardPrefix bool
+	// MergeGuards allows flat imports to combine roles from different
+	// guards when their names compare equal in the destination.
+	MergeGuards bool
 	// WithTeams keeps spatie's teams apart: a role of a team becomes a role
 	// of that team as a context. Without it, a run that selects a role, an
 	// assignment or a direct permission of a team stops before it writes.
@@ -120,9 +123,15 @@ var errDryRun = errors.New("pbac: dry run")
 // global role that a model holds in a team also becomes that team's role of
 // the same name, which the model is assigned instead.
 func MigrateFromSpatie(ctx context.Context, options SpatieOptions) (SpatieResult, error) {
-	run := spatieRun{pbac: From(ctx), options: options}
+	p := From(ctx)
 
-	return run.run(ctx)
+	return p.migrateFromSpatie(p.storage(ctx), options)
+}
+
+func (p *PBAC) migrateFromSpatie(ctx context.Context, options SpatieOptions) (SpatieResult, error) {
+	run := spatieRun{pbac: p, options: options}
+
+	return run.run(db.Writer(ctx))
 }
 
 type spatieRun struct {
@@ -240,7 +249,7 @@ func (r *spatieRun) plan(ctx context.Context, collapse bool) error {
 	if err := r.readNameCollation(ctx); err != nil {
 		return err
 	}
-	conflicts, err := r.planRoles(ctx)
+	conflicts, guardConflicts, err := r.planRoles(ctx)
 	if err != nil {
 		return err
 	}
@@ -251,10 +260,15 @@ func (r *spatieRun) plan(ctx context.Context, collapse bool) error {
 		}
 		conflicts = append(conflicts, direct...)
 	}
+	conflicts = append(conflicts, guardConflicts...)
 	if len(conflicts) > 0 {
 		slices.Sort(conflicts)
+		message := "conflicting roles: " + strings.Join(slices.Compact(conflicts), ", ")
+		if len(guardConflicts) != 0 {
+			message += ". Use -guard to select one guard, -guard-prefix to prefix names, or -merge-guards to allow the merges."
+		}
 
-		return errors.New("conflicting roles: " + strings.Join(slices.Compact(conflicts), ", "))
+		return errors.New(message)
 	}
 
 	return nil
@@ -753,21 +767,21 @@ type roleGroup struct {
 
 // planRoles decides which PBAC role each source role becomes and returns the
 // names that conflict.
-func (r *spatieRun) planRoles(ctx context.Context) ([]string, error) {
+func (r *spatieRun) planRoles(ctx context.Context) ([]string, []string, error) {
 	cfg := r.pbac.config
 	r.roles, r.copies = map[string]*importedRole{}, map[string][]*teamCopy{}
 
 	rows, _, err := r.sourceRows(ctx, r.options.Source.Roles, true)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	grants, err := r.sourceGrants(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	spellings, err := r.sourceSpellings(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var groups []*roleGroup
@@ -781,7 +795,7 @@ func (r *spatieRun) planRoles(ctx context.Context) ([]string, error) {
 					kind = "an integer"
 				}
 
-				return nil, fmt.Errorf(
+				return nil, nil, fmt.Errorf(
 					"the key %s of the source role [%s] is not %s, which the keys of the PBAC roles are (Keys.Primary); -with-teams keeps the key of every role",
 					row.ID, name, kind,
 				)
@@ -801,10 +815,10 @@ func (r *spatieRun) planRoles(ctx context.Context) ([]string, error) {
 
 	held, err := r.teamsHeldIn(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	var conflicts []string
+	var conflicts, guardConflicts []string
 	for _, group := range groups {
 		first := group.copies[0]
 		source := first.ID.String()
@@ -819,6 +833,11 @@ func (r *spatieRun) planRoles(ctx context.Context) ([]string, error) {
 				}
 			}
 		} else {
+			if !r.options.MergeGuards {
+				if collision := group.guardCollision(); collision != "" {
+					guardConflicts = append(guardConflicts, collision)
+				}
+			}
 			wanted = nil
 			for _, copy := range group.copies {
 				for _, permission := range grants[copy.ID.String()] {
@@ -831,20 +850,20 @@ func (r *spatieRun) planRoles(ctx context.Context) ([]string, error) {
 
 		existing, err := r.targetKey(ctx, matching(db.Table(cfg.Tables.Roles), r.place(group.name, group.team)))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if r.keepsSourceKeys() {
 			kept, _ := r.keptKey(first.ID)
 			taken, err := db.Table(cfg.Tables.Roles).WhereEq("id", kept.bind()).Exists(ctx)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			// The key column of the PBAC roles says whether the role of that
 			// name is the one under the kept key: it may hand a key back in
 			// another spelling than it took, or tell the two spellings apart.
 			same, err := matching(db.Table(cfg.Tables.Roles), r.place(group.name, group.team)).WhereEq("id", kept.bind()).Exists(ctx)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if (taken || existing != nil) && !same {
 				conflicts = append(conflicts, group.name)
@@ -853,7 +872,7 @@ func (r *spatieRun) planRoles(ctx context.Context) ([]string, error) {
 		if existing != nil {
 			same, err := r.matchesGrants(ctx, existing, wanted, false)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if !same {
 				conflicts = append(conflicts, group.name)
@@ -870,14 +889,14 @@ func (r *spatieRun) planRoles(ctx context.Context) ([]string, error) {
 				}
 				existing, err := r.targetKey(ctx, matching(db.Table(cfg.Tables.Roles), r.place(group.name, team)))
 				if err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 				if existing == nil {
 					continue
 				}
 				same, err := r.matchesGrants(ctx, existing, wanted, false)
 				if err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 				if !same {
 					conflicts = append(conflicts, label)
@@ -890,7 +909,26 @@ func (r *spatieRun) planRoles(ctx context.Context) ([]string, error) {
 		}
 	}
 
-	return conflicts, nil
+	return conflicts, guardConflicts, nil
+}
+
+func (group *roleGroup) guardCollision() string {
+	var guards []string
+	for _, row := range group.copies {
+		guard := deref(row.GuardName)
+		if !slices.Contains(guards, guard) {
+			guards = append(guards, guard)
+		}
+	}
+	if len(guards) < 2 {
+		return ""
+	}
+	slices.Sort(guards)
+	if guards[0] == "" {
+		guards[0] = "<none>"
+	}
+
+	return fmt.Sprintf("%s (guards: %s)", group.name, strings.Join(guards, ", "))
 }
 
 // placeKey tells a team from the global roles in a map key.
@@ -1115,7 +1153,10 @@ func (r *spatieRun) importGrant(ctx context.Context, role, permission any) error
 	return r.pbac.ensureGrant(ctx, role, permission, nil, nil)
 }
 
-func (r *spatieRun) importAssignment(ctx context.Context, role any, link spatieLink) error {
+func (r *spatieRun) importAssignment(ctx context.Context, role any, link spatieLink, source string, reference Key) error {
+	if err := r.validateHolderKey(ctx, link, source, reference); err != nil {
+		return err
+	}
 	columns := r.pbac.config.Columns
 
 	return r.upsert(ctx, r.pbac.config.Tables.ModelHasRoles, db.Values{
@@ -1123,6 +1164,16 @@ func (r *spatieRun) importAssignment(ctx context.Context, role any, link spatieL
 		"model_type":          link.ModelType,
 		columns.ModelMorphKey: link.ModelID.value,
 	}, nil, false)
+}
+
+func (r *spatieRun) validateHolderKey(ctx context.Context, link spatieLink, source string, reference Key) error {
+	key, err := KeyOf(link.ModelID.value)
+	if err != nil || !fitsMorphKey(ctx, key, r.pbac.config.Keys.ModelMorph) {
+		return fmt.Errorf("PBAC holder key %q in source table [%s], reference [%s], cannot be stored exactly",
+			fmt.Sprint(link.ModelID.value), source, reference)
+	}
+
+	return nil
 }
 
 func (r *spatieRun) migrateRoleAssignments(ctx context.Context) (int, error) {
@@ -1144,7 +1195,7 @@ func (r *spatieRun) migrateRoleAssignments(ctx context.Context) (int, error) {
 				}
 			}
 		}
-		if err := r.importAssignment(ctx, target, link); err != nil {
+		if err := r.importAssignment(ctx, target, link, r.options.Source.ModelHasRoles, link.RoleID); err != nil {
 			return 0, err
 		}
 		count++
@@ -1255,6 +1306,9 @@ func (r *spatieRun) directRoleConflicts(ctx context.Context) ([]string, error) {
 	var holders []*holder
 	byIdentity := map[[3]string]*holder{}
 	for _, link := range links {
+		if err := r.validateHolderKey(ctx, link, r.options.Source.ModelHasPermissions, link.PermissionID); err != nil {
+			return nil, err
+		}
 		team := r.teamOf(link.Team)
 		identity := [3]string{link.ModelType, fmt.Sprint(link.ModelID.value), placeKey(team)}
 		if byIdentity[identity] == nil {
@@ -1350,7 +1404,7 @@ func (r *spatieRun) collapseDirectPermissions(ctx context.Context) (int, error) 
 		if err := r.importGrant(ctx, role, permission); err != nil {
 			return 0, err
 		}
-		if err := r.importAssignment(ctx, role, link); err != nil {
+		if err := r.importAssignment(ctx, role, link, r.options.Source.ModelHasPermissions, link.PermissionID); err != nil {
 			return 0, err
 		}
 		count++
@@ -1484,6 +1538,7 @@ func (c *migrateFromSpatie) Flags(flags *flag.FlagSet) {
 	flags.StringVar(&c.options.TeamColumn, "team-column", defaults.TeamColumn, "Spatie team `column` on roles, model_has_roles and model_has_permissions")
 	flags.StringVar(&c.options.Guard, "guard", "", "Only migrate rows whose guard_name is `guard` (otherwise every guard)")
 	flags.BoolVar(&c.options.GuardPrefix, "guard-prefix", false, `Prefix permission and role names with "<guard>:"`)
+	flags.BoolVar(&c.options.MergeGuards, "merge-guards", false, "Allow roles from different guards to merge by name in a flat import")
 	flags.BoolVar(&c.options.WithTeams, "with-teams", false, "Keep each team's roles as roles of that team (needs -team-type)")
 	flags.StringVar(&c.options.TeamType, "team-type", "", "Morph `type` of the team model, the context type of the roles of a team")
 	flags.BoolVar(&c.options.CollapseDirectPermissions, "collapse-direct-permissions", false, `Turn model_has_permissions into per-model roles named "user:<id>", or "user:<id>:team:<team>" in a team`)
@@ -1493,6 +1548,8 @@ func (c *migrateFromSpatie) Flags(flags *flag.FlagSet) {
 func (c *migrateFromSpatie) Run(ctx context.Context, out *console.Console) error {
 	if c.connection != "" {
 		ctx = db.Connection(ctx, c.connection)
+	} else {
+		ctx = c.pbac.storage(ctx)
 	}
 	if c.options.Commit {
 		out.Info("Running migration in COMMIT mode.")
@@ -1500,7 +1557,7 @@ func (c *migrateFromSpatie) Run(ctx context.Context, out *console.Console) error
 		out.Info("Running migration in DRY-RUN mode (use -commit to persist).")
 	}
 
-	result, err := MigrateFromSpatie(ctx, c.options)
+	result, err := c.pbac.migrateFromSpatie(ctx, c.options)
 	if err != nil {
 		return err
 	}

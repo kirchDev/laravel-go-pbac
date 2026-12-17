@@ -60,8 +60,12 @@ func TestTextKeysWorkEndToEnd(t *testing.T) {
 			}))
 			tenant := &pbac.Target{Type: "tenant", Key: pbac.TextKey(str.UUID7())}
 			ctx := within(t, client.Context(), tenant)
-			member := &Member{ID: str.ULID()}
-			post := pbac.Target{Type: "post", Key: pbac.TextKey(str.UUID())}
+			newKey := str.UUID7
+			if kind == pbac.KeyULID {
+				newKey = str.ULID
+			}
+			member := &Member{ID: newKey()}
+			post := pbac.Target{Type: "post", Key: pbac.TextKey(newKey())}
 
 			admin := must(pbac.FindOrCreateRoleIn(ctx, pbac.In(tenant), "admin"))
 			if _, isInt := admin.ID.Int(); isInt || admin.ID.IsZero() {

@@ -7,7 +7,9 @@ A Go **library module**, not an app: policy-based access control for [Laravel fo
 - `go test ./...`, `gofmt -s -l .` (must print nothing; fix with `gofmt -s -w .`), `go vet ./...`, `golangci-lint run`.
 - `pnpm check` / `check:fix` — oxlint + oxfmt over JS, JSON, YAML and Markdown, the TypeScript typecheck, and the permission-policy parity check.
 - The gate is `verify` in `.tituskirch-skills.json`.
-- Conventional Commits, enforced by commitlint. Never `--no-verify` unless asked. release-please cuts releases on `main`; the tag is the release, the Go module proxy serves it.
+- Use Conventional Commits. Commitlint enforces them. Use `--no-verify` only when explicitly asked.
+- `dev` accepts signed commits only. Keep commit signing enabled. If signing fails, stop and report it.
+- bumpthis uses `bumpthis.toml` to prepare releases on `main`. Merging the release PR publishes the `v{version}` tag and GitHub release. The Go module proxy serves the tagged module.
 
 ## Architecture
 
