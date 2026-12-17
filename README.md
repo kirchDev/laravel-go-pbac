@@ -1,6 +1,11 @@
 <div align="center">
 
-# 🛡️ laravel-go-pbac
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kirchDev/laravel-pbac/v0.13.0/docs/_assets/brand/mark-dark.svg">
+  <img src="https://raw.githubusercontent.com/kirchDev/laravel-pbac/v0.13.0/docs/_assets/brand/mark.svg" alt="" width="64">
+</picture>
+
+# laravel-go-pbac
 
 **Policy-based access control for [Laravel for Go](https://laravel.com/go/docs)** — roles, permissions scoped to teams or records, and decision traces that say why.
 
@@ -42,15 +47,19 @@ Requires Laravel for Go v0.3.0 and Go 1.27 or later.
 go get github.com/kirchDev/laravel-go-pbac
 ```
 
-Add `pbac.New()` to `laravel.Options.Packages` and run `laravel migrate`. The [installation guide](https://laravel-pbac.duxt.page/go/getting-started/installation) covers registration and schema settings; the Go API is on [pkg.go.dev](https://pkg.go.dev/github.com/kirchDev/laravel-go-pbac).
+Add `pbac.New()` to `laravel.Options.Packages` and run `laravel migrate`. The [installation guide](https://laravel-pbac.duxt.page/go/getting-started/installation) covers registration and schema settings. Run the [first authorization test](https://laravel-pbac.duxt.page/go/getting-started/first-run). The Go API is on [pkg.go.dev](https://pkg.go.dev/github.com/kirchDev/laravel-go-pbac).
 
 ## 🤝 Contributing
 
 Target `dev` and use Conventional Commits; setup and checks are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Branding
+
+The Go edition uses the shared PBAC shield. The [branding guide](https://laravel-pbac.duxt.page/php/contributing/branding) covers the placeholder artwork, font and source assets.
+
 ## 🛣️ Versioning
 
-[Semantic Versioning](https://semver.org/) via [release-please](https://github.com/googleapis/release-please) — see the [release notes](https://github.com/kirchDev/laravel-go-pbac/releases). While Laravel for Go is pre-1.0, a new minor of this module may require a breaking framework upgrade.
+Releases follow [Semantic Versioning](https://semver.org/) and are prepared with bumpthis. See the [release notes](https://github.com/kirchDev/laravel-go-pbac/releases). While Laravel for Go is pre-1.0, a new minor of this module may require a breaking framework upgrade.
 
 ## 📄 License
 

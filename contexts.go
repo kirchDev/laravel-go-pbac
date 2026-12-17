@@ -84,11 +84,13 @@ func contextSet(contexts []any) ([]Target, error) {
 		}
 	}
 
-	slices.SortFunc(set, func(a, b Target) int {
-		return cmp.Or(cmp.Compare(a.Type, b.Type), cmp.Compare(a.Key.String(), b.Key.String()))
-	})
+	slices.SortFunc(set, compareTargets)
 
 	return set, nil
+}
+
+func compareTargets(a, b Target) int {
+	return cmp.Or(cmp.Compare(a.Type, b.Type), cmp.Compare(a.Key.String(), b.Key.String()))
 }
 
 // contextOf identifies one context, and returns the model itself for
@@ -143,7 +145,7 @@ func bareContext(target Target) (Target, reflect.Value, error) {
 	if id, ok := target.Key.Int(); ok && id == 0 {
 		unsaved = true
 	}
-	if target.Type == "" || target.Key.IsZero() || unsaved {
+	if target.Type == "" || target.Key.IsZero() || unsaved || target.draft {
 		return Target{}, reflect.Value{}, &InvalidContextError{
 			Reason: "a context needs a morph type and a key, such as a saved model has",
 		}

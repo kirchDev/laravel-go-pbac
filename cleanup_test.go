@@ -67,8 +67,8 @@ func TestCleanupModelRemovesOnlyTheMatchingContextRoles(t *testing.T) {
 	if len(must(pbac.Roles(ctx, deleted))) != 0 || !must(pbac.HasRoleIn(ctx, pbac.Global(), sameKey, global)) {
 		t.Fatal("cleanup should remove assignments only for the matching holder")
 	}
-	if !must(global.HasPermissionTo(ctx, "projects.view", *deleted)) {
-		t.Fatal("the global role should keep its grant targeting the deleted model")
+	if must(global.HasPermissionTo(ctx, "projects.view", *deleted)) {
+		t.Fatal("cleanup should remove the grant targeting the deleted model")
 	}
 }
 

@@ -4,7 +4,7 @@ description: One page per feature, from roles and contexts to policies, traces a
 icon: lucide:book-open
 ---
 
-Each guide covers one feature: what it does, a working example, its variations and why it works the way it does.
+Start with [roles and contexts](/guides/roles-and-contexts) to decide where access applies. Use [permissions and targets](/guides/permissions-and-targets) to limit what a role grants.
 
 ::page-cards
 ::

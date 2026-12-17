@@ -1,9 +1,11 @@
 package pbac
 
 import (
-	"fmt"
+	"context"
+	"database/sql"
 	"reflect"
 
+	"go.laravel.com/db"
 	"go.laravel.com/model"
 )
 
@@ -17,10 +19,11 @@ type Target struct {
 	// Key is the model's primary key.
 	Key Key
 
-	// declared is the contexts the record names, and nil for a record that
-	// names none.
 	declared *declaration
+	resolver HasContexts
 	record   any
+	origin   *sql.DB
+	draft    bool
 }
 
 // declaration is the contexts a record belongs to. It is resolved when the
@@ -43,25 +46,63 @@ type HasContexts interface {
 	PBACContexts() []any
 }
 
-// TargetOf identifies m by its morph type and its ID field, with the contexts
-// it names when it is a [HasContexts]. Access policies and grant conditions
-// receive m as the original record. TargetOf panics when T isn't a model.
+// TargetOf snapshots a model's morph type and current ID. Capture it before
+// changing the ID if the check should use the stored identity. Pass
+// [Target.Draft] for a new record with a preassigned ID. Policies and grant
+// conditions receive the original model pointer, and PBAC re-evaluates
+// [HasContexts] when using the snapshot as a record.
 func TargetOf[T any](m *T) Target {
-	field, err := model.KeyField(reflect.TypeFor[T]())
-	if err != nil {
-		panic(fmt.Sprintf("pbac: %v", err))
+	if m == nil {
+		return Target{}
 	}
-
-	target := Target{
-		Type:   model.MorphName[T](),
-		Key:    mustKey(reflect.ValueOf(m).Elem().FieldByIndex(field.Index).Interface()),
-		record: m,
+	target := Target{record: m}
+	value := reflect.ValueOf(m).Elem()
+	if value.Kind() != reflect.Struct {
+		return target
 	}
-	if record, ok := any(m).(HasContexts); ok {
-		target.declared = declaredContexts(record)
+	target.Type = morphName(reflect.ValueOf(m))
+	if field, err := model.KeyField(value.Type()); err == nil {
+		if id, err := value.FieldByIndexErr(field.Index); err == nil {
+			target.Key, _ = KeyOf(id.Interface())
+		}
 	}
+	target.draft = target.Key.String() == "0"
+	target.resolver, _ = any(m).(HasContexts)
 
 	return target
+}
+
+// Draft returns a record that has no stored identity for authorization.
+// Its context declarations, policies and conditions can still apply.
+func (t Target) Draft() Target {
+	t.draft = true
+
+	return t
+}
+
+// OnConnection associates the holder with the given context's database.
+// Authorization uses this identity to keep equal keys on different
+// databases separate. Targets and role contexts can live on any database.
+func (t Target) OnConnection(ctx context.Context) Target {
+	t.origin = db.From(db.Writer(ctx)).Pool()
+
+	return t
+}
+
+func (p *PBAC) holderMatches(ctx context.Context, actor Target) bool {
+	return matchesStorage(ctx, actor.origin)
+}
+
+func (t Target) identified() bool {
+	return !t.draft && t.Type != "" && t.Key.String() != ""
+}
+
+func (t Target) resolveContexts() *Target {
+	if t.resolver != nil {
+		t.declared = declaredContexts(t.resolver)
+	}
+
+	return &t
 }
 
 func declaredContexts(record HasContexts) (declared *declaration) {
@@ -71,7 +112,25 @@ func declaredContexts(record HasContexts) (declared *declaration) {
 			declared = &declaration{err: &InvalidContextError{Reason: "could not resolve the record's contexts"}}
 		}
 	}()
-	set, err := contextSet(record.PBACContexts())
+
+	return targetDeclaration(record.PBACContexts())
+}
+
+// A relationship can name optional contexts. A missing relationship adds
+// no scope, while an invalid non-null context fails resolution.
+func targetDeclaration(contexts []any) *declaration {
+	present := make([]any, 0, len(contexts))
+	for _, candidate := range contexts {
+		if candidate == nil {
+			continue
+		}
+		value := reflect.ValueOf(candidate)
+		if value.Kind() == reflect.Pointer && value.IsNil() {
+			continue
+		}
+		present = append(present, candidate)
+	}
+	set, err := contextSet(present)
 
 	return &declaration{contexts: set, err: err}
 }
@@ -82,10 +141,10 @@ func declaredContexts(record HasContexts) (declared *declaration) {
 // target it was never called on is not limited by contexts at all.
 //
 // A context that can't be used makes every check on the record deny with
-// [ReasonPolicyDenied].
+// [ReasonContextResolutionFailed].
 func (t Target) Within(contexts ...any) Target {
-	set, err := contextSet(contexts)
-	t.declared = &declaration{contexts: set, err: err}
+	t.resolver = nil
+	t.declared = targetDeclaration(contexts)
 
 	return t
 }

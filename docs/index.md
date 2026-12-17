@@ -5,7 +5,39 @@ icon: lucide:book-open-text
 navigation: false
 ---
 
-Give roles and permissions to users or other models. Scope roles to a team, project or organisation, and inspect how each check reached its decision.
+Use laravel-go-pbac to authorize Laravel for Go requests, jobs and commands with roles, contextual grants and stored access policies. [Install PBAC](/getting-started/installation) and [run the first authorization test](/getting-started/first-run).
 
-::page-cards
+## Getting started
+
+::page-cards{path="/getting-started"}
+::
+
+## Guides
+
+::page-cards{path="/guides"}
+::
+
+## Integration
+
+::page-cards{path="/integration"}
+::
+
+## Concepts
+
+::page-cards{path="/concepts"}
+::
+
+## Upgrading
+
+::page-cards{path="/upgrading"}
+::
+
+## Reference
+
+::page-cards{path="/reference"}
+::
+
+## Contributing
+
+::page-cards{path="/contributing"}
 ::
