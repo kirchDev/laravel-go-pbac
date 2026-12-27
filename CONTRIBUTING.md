@@ -26,7 +26,7 @@ go test ./...
 
 ## Running the suite
 
-The gate is `verify` in [`.tituskirch-skills.json`](.tituskirch-skills.json). Run it before you push:
+Run the following checks before pushing.
 
 ```bash
 pnpm check && test -z "$(gofmt -s -l .)" && go vet ./... && golangci-lint run && go test ./...
