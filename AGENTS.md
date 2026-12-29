@@ -6,7 +6,7 @@ A Go **library module**, not an app: policy-based access control for [Laravel fo
 
 - `go test ./...`, `gofmt -s -l .` (must print nothing; fix with `gofmt -s -w .`), `go vet ./...`, `golangci-lint run`.
 - `pnpm check` / `check:fix` — oxlint + oxfmt over JS, JSON, YAML and Markdown, the TypeScript typecheck, and the permission-policy parity check.
-- The gate is `verify` in `.tituskirch-skills.json`.
+- The full local check is `pnpm check && test -z "$(gofmt -s -l .)" && go vet ./... && golangci-lint run && go test ./...`.
 - Use Conventional Commits. Commitlint enforces them. Use `--no-verify` only when explicitly asked.
 - `dev` accepts signed commits only. Keep commit signing enabled. If signing fails, stop and report it.
 - bumpthis uses `bumpthis.toml` to prepare releases on `main`. Merging the release PR publishes the `v{version}` tag and GitHub release. The Go module proxy serves the tagged module.
@@ -17,7 +17,7 @@ A Go **library module**, not an app: policy-based access control for [Laravel fo
 - A check runs `PBAC.inspect` (`authorize.go`) → the per-unit-of-work store (`cache.go`, `laravel.Once`), keyed on actor + ability + active contexts + target with its context declaration → `grantingRole` (`query.go`), the single source of truth.
 - The active contexts are a context value (`contexts.go`), set only by `WithContexts`; nothing else resolves them, and with none set only global roles count. A role lives in one `Place` — global, or one context.
 - Table names, column names and key types come from `Config.Schema` at run time — in the queries and in the migrations. That is why `Role` and `Permission` are plain structs over `db.Table`, not models, whose table is fixed by their type.
-- Migrations run without the application's context, so they cannot reach the service: `migrations.For(schema)` closes over the schema, and `migrations.All` is `For(DefaultSchema())`.
+- `migrations` cannot import `pbac`, and its migrations also run through a plain `db.Migrator`, so they never look up the service: `migrations.For(schema)` closes over the schema, and `migrations.All` is `For(DefaultSchema())`.
 - `Key` (`key.go`) holds an integer or a text key and binds per `KeyType`.
 
 ## Things that are easy to get wrong

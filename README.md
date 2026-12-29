@@ -41,7 +41,7 @@ That's it. A role, a permission and a check, in the same database a Laravel app 
 
 ## 📦 Install & run
 
-Requires Laravel for Go v0.3.0 and Go 1.27 or later.
+Requires Laravel for Go v0.7.0 and Go 1.27 or later.
 
 ```bash
 go get github.com/kirchDev/laravel-go-pbac
