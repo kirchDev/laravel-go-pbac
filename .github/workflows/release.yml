@@ -20,9 +20,9 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: kirchDev/bumpthis/.github/workflows/reusable-release.yml@3b1af2c628e6a3e866888f04c92463b825495399 # bumpthis-v0.10.0
+    uses: kirchDev/bumpthis/.github/workflows/reusable-release.yml@eed2a9529184aa00c9c9586d55875d38a0f526e7 # bumpthis-v0.12.0
     with:
-      cli-tag: bumpthis-v0.10.0
+      cli-tag: bumpthis-v0.12.0
       environment: release
     secrets:
       RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
