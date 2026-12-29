@@ -1,5 +1,11 @@
 # Changelog
 
+# 0.5.1 (2026-12-29)
+
+## Documentation
+
+- explain how stored ULID keys behave after the framework upgrade (#51, [eb804eb](https://github.com/kirchdev/laravel-go-pbac/commit/eb804ebbe4d90ae6cebde6324794deb15ffedaa5))
+
 # 0.5.0 (2026-12-29)
 
 ## ⚠ BREAKING CHANGES
