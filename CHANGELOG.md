@@ -1,5 +1,11 @@
 # Changelog
 
+# 0.5.2 (2026-12-29)
+
+## Documentation
+
+- correct the fallback name of the policy pivot key (#54, [143331c](https://github.com/kirchdev/laravel-go-pbac/commit/143331c274702c286f572325c7ce6ea82ce7191f))
+
 # 0.5.1 (2026-12-29)
 
 ## Documentation
