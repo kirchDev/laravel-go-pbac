@@ -1,5 +1,11 @@
 # Changelog
 
+# 0.5.0 (2026-12-29)
+
+## ⚠ BREAKING CHANGES
+
+- require Laravel for Go v0.7.0 (#48, [7168b33](https://github.com/kirchdev/laravel-go-pbac/commit/7168b336640ac47029460e0096d15d427fa32fd8))
+
 # 0.4.0 (2026-12-17)
 
 ## ⚠ BREAKING CHANGES
