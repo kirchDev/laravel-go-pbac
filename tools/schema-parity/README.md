@@ -46,7 +46,7 @@ and exits 1 when any comparison differs.
 
 | Variable                  | Default                                  | What it sets                                      |
 | :------------------------ | :--------------------------------------- | :------------------------------------------------ |
-| `PBAC_PHP_VERSION`        | `0.8.0`                                  | The laravel-pbac version to compare with.         |
+| `PBAC_PHP_VERSION`        | `0.13.2`                                 | The laravel-pbac version to compare with.         |
 | `PBAC_PHP_LEGACY_VERSION` | `0.7.2`                                  | The version whose tables the upgrades start from. |
 | `PBAC_PHP_REPOSITORY`     | `https://github.com/kirchDev/laravel-pbac` | Where Composer takes laravel-pbac from; a local checkout's absolute path works too. |
 | `PBAC_PARITY_ENGINES`     | `sqlite pgsql mysql mariadb`             | The engines to run on.                            |
