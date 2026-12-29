@@ -99,17 +99,17 @@ func parseLevel(value string) (slog.Level, error) {
 func configFromEnv(env *config.Env) Config {
 	cfg := Config{
 		Schema:                        migrations.DefaultSchema(),
-		Connection:                    env.String("PBAC_CONNECTION", ""),
+		Connection:                    env.String("PBAC_CONNECTION"),
 		ManageExistingPermissionsOnly: env.Bool("PBAC_MANAGE_EXISTING_PERMISSIONS_ONLY", true),
 		FallbackToPolicies:            env.Bool("PBAC_FALLBACK_TO_POLICIES", true),
-		LogDecisions:                  env.Bool("PBAC_TRACE_LOG", false),
+		LogDecisions:                  env.Bool("PBAC_TRACE_LOG"),
 		LogOn:                         env.Value("PBAC_TRACE_LOG_ON", LogDenials, parseLogOn),
 		LogLevel:                      env.Value("PBAC_TRACE_LOG_LEVEL", slog.LevelInfo, parseLevel),
 		DefaultMorph:                  env.String("PBAC_DEFAULT_MORPH", "user"),
-		SpatieMigrationCommand:        env.Bool("PBAC_ENABLE_SPATIE_MIGRATION_COMMAND", false),
+		SpatieMigrationCommand:        env.Bool("PBAC_ENABLE_SPATIE_MIGRATION_COMMAND"),
 	}
 	if _, ok := env.Lookup("PBAC_TRACE_REDACT"); ok {
-		redact := env.Bool("PBAC_TRACE_REDACT", false)
+		redact := env.Bool("PBAC_TRACE_REDACT")
 		cfg.RedactTraces = &redact
 	}
 

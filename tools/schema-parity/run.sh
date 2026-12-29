@@ -8,7 +8,7 @@ set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
 repository=${PBAC_PHP_REPOSITORY:-https://github.com/kirchDev/laravel-pbac}
-current=${PBAC_PHP_VERSION:-0.8.0}
+current=${PBAC_PHP_VERSION:-0.13.2}
 legacy=${PBAC_PHP_LEGACY_VERSION:-0.7.2}
 engines=${PBAC_PARITY_ENGINES:-sqlite pgsql mysql mariadb}
 work=${PBAC_PARITY_WORK:-$(mktemp -d)}
